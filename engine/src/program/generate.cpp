@@ -8860,6 +8860,7 @@ int main(int argc, char** argv) {
     // block decides), a split, or STRATA_MTP_KEEP=1.
     // A LAYER SPLIT WALKS THE SAME STEP ON THE CARD THAT HOLDS THE DRAFTER (the last stage's, or CUDA0 with the drafter first): its free memory is read there, after its weights, session
     // and head are in.  DFlash2 (its pack, its ring and buffers, its draft head) is dropped by the same rule on that card; the single card keeps it as before (its own block decides).
+    bool mtp_dropped_for_room = false;   // the block below took --mtp out of this start (short of VRAM)
     {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr;
         if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && std::getenv("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
@@ -8882,6 +8883,7 @@ int main(int argc, char** argv) {
                                      "need about %.2f GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
                              card.c_str(), (double) free_now / 1073741824.0, (double) layer_b / 1073741824.0, (double) head_b / 1073741824.0, (double) need / 1073741824.0);
                 o.mtp.clear();
+                mtp_dropped_for_room = true;
             }
         }
         // DFlash2 alone (--draft-fallback none, what Auto passes) on a stage that cannot hold it: no drafter, said in one line, instead of a start that ends
@@ -13682,9 +13684,13 @@ int main(int argc, char** argv) {
         // whole prompt: a turn that reuses a cached conversation prefix and reads a few hundred tokens gains nothing
         // from the room and does not take it.  Unset (the default): not one line below runs, and the prompt path is
         // laid out exactly as before.
-        const int64_t mtp_room_min = [] {
+        const int64_t mtp_room_min = [&] {
             const char* v = std::getenv("STRATA_MTP_ROOM_MIN");
             if (v == nullptr || v[0] == '\0') return (int64_t) -1;
+            if (mtp_dropped_for_room) {   // the layer whose room it lends is not in this start: nothing to lend, not an error
+                std::fprintf(stderr, "strata generate: STRATA_MTP_ROOM_MIN is not used in this start: it runs without the draft layer (short of GPU memory, above)\n");
+                return (int64_t) -1;
+            }
             char* end = nullptr;
             const long long n = std::strtoll(v, &end, 10);
             if (end == v || *end != '\0' || n < 0) return (int64_t) -2;   // not a count: say so, not "0: every request"
