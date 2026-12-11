@@ -129,10 +129,20 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaHostRegister hipHostRegister
 #define cudaHostUnregister hipHostUnregister
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
+#if defined(_WIN32)   // Windows: which hardware queue a stream lands on is chosen (STRATA_STREAM_MAP), see win_stream_place.hpp
+#include "strata/platform/win_stream_place.hpp"
+#define cudaStreamCreate(s) strata_stream_place::create((s), 0, false, __FILE__, __LINE__)
+#define cudaStreamCreateWithFlags(s, f) strata_stream_place::create((s), (f), true, __FILE__, __LINE__)
+#else
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#endif
 #define cudaStreamCreateWithPriority hipStreamCreateWithPriority
+#if defined(_WIN32)
+#define cudaStreamDestroy(s) strata_stream_place::destroy((s))
+#else
 #define cudaStreamDestroy hipStreamDestroy
+#endif
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery
 #define cudaStreamWaitEvent hipStreamWaitEvent

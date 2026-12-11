@@ -3,6 +3,8 @@
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/safetensors.hpp"   // EXL3: the n-gram table's header
+#include "strata/kernels/cpu/exl3.hpp"        // EXL3: the ring decode
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -304,6 +307,24 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    // EXL3 n-gram table (`exl3_ngram_trellis`): rows are `1 + PLE_HEAD_DIM*K/16` uint16 ring words (word 0 = fp16
+    // scale), decoded with the mul1 codebook plus a per-head bias (docs/EXL3.md).
+    bool exl3 = false;
+    int ng_K = 0;
+    uint32_t ng_dim = PLE_HEAD_DIM;
+    PleConsts consts = ple_artifact_consts();
+    std::vector<uint16_t> mul1_lut;
+    std::vector<float> head_bias;          // [n_heads * ng_dim]
+    std::vector<int64_t> head_offsets;     // [n_heads], the running sums of the head vocab sizes
+    /// The row's values: `row_index` (the table row) picks the head whose bias an EXL3 row takes; a GGUF row ignores it.
+    void decode(const uint8_t* row, uint32_t row_index, float* out160) const {
+        if (!exl3) { fmt->dequant(row, scale, out160); return; }
+        int head = 0;
+        for (size_t h = 1; h < head_offsets.size(); ++h)
+            if ((int64_t) row_index >= head_offsets[h]) head = (int) h;
+        const float* bias = head_bias.empty() ? nullptr : head_bias.data() + (size_t) head * ng_dim;
+        strata::kernels::cpu::exl3_ngram_decode_row((const uint16_t*) row, ng_K, mul1_lut.data(), (int) ng_dim, bias, out160);
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -582,6 +603,117 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 #endif
 }
 
+bool PleTable::open_exl3(const std::string& path, std::string& err, const PleIoOptions& io) {
+    close();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { err = "cannot open " + path; return false; }
+    uint64_t hn = 0;
+    in.read(reinterpret_cast<char*>(&hn), 8);
+    if (!in || hn == 0 || hn > (256ull << 20)) { err = "EXL3 ngram: bad safetensors header length"; return false; }
+    std::string hdr(hn, '\0');
+    in.read(hdr.data(), (std::streamsize) hn);
+    if (!in) { err = "EXL3 ngram: short header"; return false; }
+    std::map<std::string, StTensor> tensors;
+    try {
+        tensors = strata::safetensors_detail::HeaderParser(hdr.data(), hdr.data() + hn).parse();
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    const uint64_t data_start = 8 + hn;
+
+    std::string prefix;
+    for (const auto& kv : tensors)
+        if (kv.first.size() > 10 && kv.first.compare(kv.first.size() - 10, 10, ".head_bias") == 0)
+            prefix = kv.first.substr(0, kv.first.size() - 10);
+    if (prefix.empty()) { err = "EXL3 ngram: no .head_bias tensor"; return false; }
+
+    std::vector<const StTensor*> shards;
+    for (const auto& kv : tensors)
+        if (kv.first.rfind(prefix + ".shard_", 0) == 0 && kv.first.size() > 8 &&
+            kv.first.compare(kv.first.size() - 8, 8, ".trellis") == 0)
+            shards.push_back(&kv.second);
+    // The 3.05 turboderp upload splits the rings into 128 shard_N.trellis tensors; later uploads merge them into one
+    // prefix.trellis of the same [rows, words] shape. One tensor is the one-shard case of the contiguity check below.
+    if (shards.empty()) {
+        auto single = tensors.find(prefix + ".trellis");
+        if (single != tensors.end() && single->second.shape.size() == 2) shards.push_back(&single->second);
+    }
+    if (shards.empty()) { err = "EXL3 ngram: no shard_N.trellis tensors"; return false; }
+    if (shards[0]->shape.size() != 2) { err = "EXL3 ngram: bad ring shape"; return false; }
+    const int words = (int) shards[0]->shape[1];
+
+    uint64_t minb = UINT64_MAX, maxe = 0, total_rows = 0;
+    for (const StTensor* st : shards) {
+        if (st->shape.size() != 2 || (int) st->shape[1] != words) { err = "EXL3 ngram: rings differ in width"; return false; }
+        minb = std::min(minb, st->begin);
+        maxe = std::max(maxe, st->end);
+        total_rows += (uint64_t) st->shape[0];
+    }
+    const uint64_t row_bytes = (uint64_t) words * 2;
+    if (maxe - minb != total_rows * row_bytes) { err = "EXL3 ngram: ring shards are not contiguous"; return false; }
+    if ((words - 1) * 16 % PLE_HEAD_DIM != 0) { err = "EXL3 ngram: unsupported ring width"; return false; }
+    const int K = (words - 1) * 16 / PLE_HEAD_DIM;
+    if (K < 1 || K > 8) { err = "EXL3 ngram: ring bitrate out of range"; return false; }
+    if (row_bytes > (uint64_t) PLE_ROW_BYTES_MAX) { err = "EXL3 ngram: a ring row is wider than the reader's row buffers"; return false; }
+
+    auto read_tensor = [&](const std::string& name, void* dst, size_t nbytes) -> bool {
+        auto it = tensors.find(name);
+        if (it == tensors.end() || it->second.nbytes() < nbytes) return false;
+        in.clear();
+        in.seekg((std::streamoff) (data_start + it->second.begin));
+        in.read(reinterpret_cast<char*>(dst), (std::streamsize) nbytes);
+        return (bool) in;
+    };
+    const StTensor* hb = tensors.count(prefix + ".head_bias") ? &tensors[prefix + ".head_bias"] : nullptr;
+    if (!hb || hb->shape.size() != 2) { err = "EXL3 ngram: missing head_bias"; return false; }
+    const int n_heads = (int) hb->shape[0];
+    const uint32_t dim = (uint32_t) hb->shape[1];
+    if ((int) dim != PLE_HEAD_DIM || n_heads != PLE_N_HEADS) { err = "EXL3 ngram: unexpected head geometry"; return false; }
+    std::vector<uint16_t> hb_bits((size_t) n_heads * dim);
+    std::vector<int64_t> ho_vals(n_heads);
+    std::vector<int64_t> hv_vals(n_heads);
+    int64_t lm_vals[NGRAM_SIZE] = {};
+    if (!read_tensor(prefix + ".head_bias", hb_bits.data(), hb_bits.size() * 2) ||
+        !read_tensor(prefix + ".head_offsets", ho_vals.data(), ho_vals.size() * 8)) {
+        err = "EXL3 ngram: cannot read head metadata";
+        return false;
+    }
+    if (read_tensor(prefix + ".head_vocab_sizes", hv_vals.data(), hv_vals.size() * 8)) {
+        for (int i = 0; i < PLE_N_HEADS; ++i) {
+            impl_->consts.vocab[i] = (uint64_t) hv_vals[(size_t) i];
+            impl_->consts.offset[i] = (uint64_t) ho_vals[(size_t) i];
+        }
+    }
+    if (read_tensor(prefix + ".layer_multipliers", lm_vals, sizeof lm_vals)) {
+        for (int i = 0; i < NGRAM_SIZE; ++i) impl_->consts.mult[i] = (uint64_t) lm_vals[i];
+    }
+    impl_->head_bias.resize(hb_bits.size());
+    for (size_t i = 0; i < hb_bits.size(); ++i) impl_->head_bias[i] = f32_from_f16(hb_bits[i]);
+    impl_->head_offsets = std::move(ho_vals);
+    impl_->mul1_lut.resize(1u << 16);
+    strata::kernels::cpu::exl3_codebook_lut(strata::kernels::cpu::Exl3Codebook::Mul1, impl_->mul1_lut.data());
+
+    impl_->exl3 = true;
+    impl_->ng_K = K;
+    impl_->ng_dim = dim;
+    impl_->rb = (uint32_t) row_bytes;
+    impl_->n_rows = total_rows;
+    in.close();
+    if (io.mode != PleIo::Direct)
+        std::fprintf(stderr, "strata: EXL3 n-gram table: read with --ple-io direct (the other modes are not carried over yet)\n");
+    const uint64_t table_offset = data_start + minb;
+    impl_->path = path;
+    impl_->table_offset = table_offset;
+    if (!impl_->reader.open(path, table_offset, total_rows, io.max_inflight, io.cache_rows, err, io.io_thread, impl_->rb)) {
+        close();
+        return false;
+    }
+    impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+    impl_->mode = PleIo::Direct;
+    return true;
+}
+
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
@@ -597,6 +729,12 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+    impl_->exl3 = false;
+    impl_->ng_K = 0;
+    impl_->consts = ple_artifact_consts();
+    impl_->head_bias.clear();
+    impl_->head_offsets.clear();
+    impl_->mul1_lut.clear();
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -608,7 +746,8 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const { return impl_->exl3 ? "EXL3" : impl_->fmt->name; }
+const PleConsts& PleTable::consts() const { return impl_->consts; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -624,7 +763,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
             return;
         }
-        impl_->decode(raw, out160);
+        impl_->decode(raw, row, out160);
         if (Impl::check_on()) impl_->check_row("read_row", row, raw, out160);
         impl_->bytes_read += impl_->rb;
         return;
@@ -633,7 +772,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
+    impl_->decode(impl_->data + (size_t) row * impl_->rb, row, out160);
     impl_->bytes_read += impl_->rb;
 }
 
@@ -671,7 +810,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
-            impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+            impl_->decode(impl_->raw + (size_t) h * impl_->rb, impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
         if (Impl::check_on())
             for (int h = 0; h < PLE_N_HEADS; ++h)
                 impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
@@ -711,7 +850,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 if (!collect_ok) return false;
                 for (size_t t = 0; t < n_tokens; ++t) {
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb, rows[t * PLE_N_HEADS + (size_t) h],
                                       out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                         if (Impl::check_on())
                             impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
@@ -775,7 +914,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     const size_t i1 = std::min(n, i0 + chunk);
                     workers.emplace_back([&, i0, i1]() {
                         for (size_t i = i0; i < i1; ++i) {
-                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, rows[i], out + i * PLE_HEAD_DIM);
                         }
                     });
                 }
@@ -783,7 +922,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             } else {
                 for (size_t i = 0; i < n; ++i) {
                     const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
-                    impl_->decode(src, out + i * PLE_HEAD_DIM);
+                    impl_->decode(src, rows[i], out + i * PLE_HEAD_DIM);
                     if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
                 }
             }
@@ -794,7 +933,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) {
-            impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+            impl_->decode(raw.data() + i * impl_->rb, rows[i], out + i * PLE_HEAD_DIM);
             if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
         }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
@@ -848,7 +987,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
                 return false;
             }
-            impl_->decode(data + (size_t) row * rb, dst);
+            impl_->decode(data + (size_t) row * rb, row, dst);
             return true;
         };
         std::atomic<uint64_t> valid_rows{0};
@@ -916,7 +1055,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
                 continue;
             }
-            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            impl_->decode(data + (size_t) rows[i] * rb, rows[i], out + i * PLE_HEAD_DIM);
             ++valid_rows;
         }
         strata::core::progress_beat();

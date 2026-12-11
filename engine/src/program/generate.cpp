@@ -182,6 +182,16 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#if defined(STRATA_EXL3)
+#include "strata/core/exl3_flags.hpp"
+#include "strata/artifact/exl3_pack.hpp"
+#include "strata/artifact/exl3_model.hpp"
+#include "strata/artifact/exl3_resident.hpp"
+#include "strata/kernels/exl3.hpp"
+#include "strata/kernels/exl3_experts.hpp"
+#include "strata/kernels/exl3_resident_host.hpp"
+#include "strata/kernels/cpu/exl3_moe.hpp"
+#endif
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_HY4_FLASH)
 #include "strata/hy4flash_gguf/engine.hpp"
@@ -795,6 +805,8 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
+    std::string exl3_dir;              // --exl3 (STRATA_EXL3 builds): an EXL3 model dir, weights from safetensors, not a pack
+    std::string ple_exl3;              // --ple-exl3: the EXL3 n-gram table (ngram_embedding.safetensors)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -926,6 +938,10 @@ struct Options {
     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
+    bool expert_cache_given = false;           ///< --expert-cache was on the command line (the EXL3 path's auto default)
+    /// --expert-ram-cache: the EXL3 path's HOST expert cache in MiB (-1 = auto, 0 = off, the default)
+    int expert_ram_cache_mib = 0;
+    bool expert_ram_cache_given = false;
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
@@ -1000,6 +1016,9 @@ struct Options {
     /// (a smaller one only the experts it routes to), so a bigger chunk streams fewer bytes per token (the "ubatch"
     /// effect).
     bool prefill_auto = false;
+    /// --exl3: `--prefill N` was given as a number.  Only such a chunk borrows the EXL3 arena's tail ranks for its
+    /// buffers (an auto chunk is not sized for that cache: it keeps buffers of its own).  Read with --exl3 only.
+    bool prefill_explicit = false;
     /// #282, opt-in: the largest chunk `--prefill auto` may take - 8192 by default; `--prefill auto:16384` or
     /// `auto:32768` (or STRATA_PREFILL_AUTO_MAX) lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
@@ -1250,11 +1269,26 @@ struct Options {
 #endif
 };
 
+/// Opens the n-gram (PLE) table at o.ple_gguf: the GGUF shard, or - with --ple-exl3 - the EXL3 safetensors table.
+static bool ple_open(strata::kernels::PleTable& t, const Options& o, std::string& err, const strata::kernels::PleIoOptions& pio) {
+#if defined(STRATA_EXL3)
+    if (!o.ple_exl3.empty()) return t.open_exl3(o.ple_exl3, err, pio);
+#endif
+    return t.open(o.ple_gguf, err, pio);
+}
+
 void usage() {
     std::fprintf(stderr,
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+#if defined(STRATA_EXL3)
+                 "  --exl3 DIR           Experimental EXL3 safetensors model (integer K=1..8), one GPU; instead of --pack\n"
+                 "  --ple-exl3 FILE      EXL3 n-gram embedding table; alternative to --ple-gguf\n"
+                 "  --expert-ram-cache MiB|auto  EXL3: keep the recently missed experts in host RAM (default 0)\n"
+                 "                       With --exl3, --expert-cache N is N slots PER LAYER; `auto` and unset size it\n"
+                 "                       from the free VRAM, 0 turns it off.\n"
+#endif
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -1760,6 +1794,394 @@ void drive_pool_multi(void* u, const float* x, const int32_t* ids, int64_t n, in
 void drive_pool_multi_invariant(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
     drive_pool_multi_impl(u, x, ids, n, k, out, l, strata::kernels::cpu::NativeArithmetic::WindowInvariant);
 }
+
+#if defined(STRATA_EXL3)
+/// A (tokens=c, k=1) run_multi call of the CPU tier's GPU fallback carries at most this many routes - the stream's
+/// setup reserves at least an 8-token window, so no chunk can grow a buffer inside a callback.
+constexpr int64_t kExl3ChunkTokens = 8;
+/// The widest decode window the EXL3 stream serves (its workspaces and graph providers are reserved for 8 tokens).
+constexpr int kExl3WindowMaxT = 8;
+
+/// The EXL3 expert pool (--exl3): streams each layer's routed experts from the model's safetensors and runs them.
+/// Ported from the EXL3 fork without its second-GPU peer tier (Exl3Peer, P2P, peer adaptation, peer output).
+struct Exl3Drive {
+    strata::kernels::Exl3ExpertStream* stream = nullptr;
+    int cur_layer = 0;
+    bool* failed = nullptr;
+    std::vector<strata::kernels::Exl3ExpertStream*> layers;
+    int64_t n_embd = strata::core::kCompiledGeometry.n_embd;
+    std::FILE* routing = nullptr;
+    int64_t routing_calls = 0;
+    int64_t routes_seen = 0;
+    // STRATA_EXL3_PROF=1: callback service spans, printed per request and at shutdown.  HOST-ELAPSED, not CPU time
+    // and not additive GPU time.  `other` = the callback's residual (route classification, staging copies, scatter).
+    bool prof = false;
+    int64_t prof_cb = 0, prof_primary_calls = 0;
+    double prof_cb_ms = 0, prof_primary_ms = 0;
+    struct ProfileSnapshot {
+        int64_t calls, primary_calls, routes;
+        double callback_ms, primary_ms;
+    };
+    ProfileSnapshot profile_snapshot() const {
+        return {prof_cb, prof_primary_calls, routes_seen, prof_cb_ms, prof_primary_ms};
+    }
+    // (the line's shape is the fork's; its peer figures are zero here: no peer tier in this port)
+    void profile_request(const ProfileSnapshot& b) const {
+        const auto a = profile_snapshot();
+        const int64_t calls = a.calls - b.calls;
+        if (!prof || calls <= 0) return;
+        const int64_t routes = a.routes - b.routes;
+        std::fprintf(stderr, "strata EXL3 request profile: %lld callbacks, %lld primary calls, "
+                     "%lld routes, %lld peer routes (%.2f%%); callback %.3f ms = launch %.3f + "
+                     "primary %.3f + finish %.3f + other %.3f ms/call (inclusive host spans)\n",
+                     (long long) calls, (long long) (a.primary_calls - b.primary_calls),
+                     (long long) routes, 0LL, 0.0,
+                     (a.callback_ms - b.callback_ms) / calls, 0.0,
+                     (a.primary_ms - b.primary_ms) / calls, 0.0,
+                     ((a.callback_ms - b.callback_ms) - (a.primary_ms - b.primary_ms)) / calls);
+    }
+    ~Exl3Drive() {
+        if (cpu != nullptr && (cpu_rows > 0 || routes_seen > 0))
+            std::fprintf(stderr, "strata generate: EXL3 cpu tier summary: %lld of %lld routed rows computed on "
+                         "the CPU (%.1f%%)\n", (long long) cpu_rows, (long long) routes_seen,
+                         routes_seen > 0 ? 100.0 * (double) cpu_rows / (double) routes_seen : 0.0);
+        if (prof && prof_cb > 0)
+            std::fprintf(stderr, "strata generate: EXL3 callback profile (%lld layer-calls): host elapsed per "
+                         "call callback %.3f ms = primary service %.3f (%lld calls) + other %.3f (inclusive host "
+                         "spans - NOT additive GPU time)\n",
+                         (long long) prof_cb, prof_cb_ms / (double) prof_cb, prof_primary_ms / (double) prof_cb,
+                         (long long) prof_primary_calls, (prof_cb_ms - prof_primary_ms) / (double) prof_cb);
+    }
+    // the preallocated callback buffers of the CPU tier's GPU fallback (NO allocation in a callback): worst window
+    // is 8 tokens x 64 routes; every fallback row gets its own x row (k=1 call layout)
+    std::vector<float> p_x, p_out;
+    std::vector<int32_t> p_ids;
+    void fallback_buf_init(int64_t max_routes, int64_t embd) {
+        n_embd = embd;
+        p_x.assign((size_t) max_routes * (size_t) embd, 0.0f);
+        p_out.assign((size_t) max_routes * (size_t) embd, 0.0f);
+        p_ids.assign((size_t) max_routes, 0);
+    }
+    // ---- The EXL3 CPU tier (opt-in STRATA_EXL3_CPU_TIER): the stream's REFUSED rows (cache full, nothing evicted)
+    // are computed on the CPU by the ported exllamav3 kernels - the GGUF pool's overflow policy.  The service itself
+    // lives in the setup scope; the drive keeps the preallocated per-row tables the callbacks build.
+    strata::kernels::cpu::Exl3CpuMoe* cpu = nullptr;
+    std::vector<uint8_t> cpu_flag;   // tokens*k refusal flags from the stream
+    std::vector<int> cpu_ids, cpu_tok, cpu_row;
+    int64_t cpu_rows = 0;
+    int cpu_hybrid_groups = 0;  // opt-in singleton miss quota; native layout avoids cold repacks
+    int cpu_hybrid_min_misses = 4;
+    int cpu_hybrid_start(strata::kernels::Exl3ExpertStream* experts, int layer,
+                         const float* x, const int32_t* ids, int tokens, int k, float* out) {
+        const int routes = tokens * k;
+        if (!cpu || cpu_hybrid_groups <= 0 || routes > (int) cpu_flag.size()) return 0;
+        float min_res_freq = 0.f;
+        const bool cold_adapt = experts->cold_adapt_enabled();
+        if (cold_adapt) experts->observe_decode_window(layer, ids, tokens, k, &min_res_freq);
+        experts->classify(layer, ids, tokens, k, cpu_flag.data());
+        int misses = 0;
+        for (int i = 0; i < routes; ++i) if (cpu_flag[(size_t) i]) {
+            bool first = true;
+            for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) { first = false; break; }
+            misses += first;
+        }
+        if (misses < cpu_hybrid_min_misses) return 0;
+        int n = 0;
+        if (cold_adapt) {
+            struct Cand { int route; int tok; float freq; };
+            std::array<Cand, 128> cands;
+            int nc = 0;
+            for (int i = 0; i < routes && nc < (int) cands.size(); ++i) {
+                if (!cpu_flag[(size_t) i]) continue;
+                int reuse = 0;
+                for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
+                if (reuse != 1) continue;   // keep multirow weight reuse on GPU
+                cands[(size_t) nc++] = Cand{i, i / k, experts->expert_frequency(layer, ids[i])};
+            }
+            // Only sort when singleton misses exceed cpu_hybrid_groups: when nc <= cpu_hybrid_groups, the CPU hides
+            // all of them behind the GPU hit pass with zero PCIe upload; when nc > cpu_hybrid_groups (a stale
+            // layer), the CPU takes the COLDEST / speculative-draft misses while the GPU admits the HOTTEST /
+            // committed-token-0 misses into the VRAM cache.
+            if (nc > cpu_hybrid_groups) {
+                std::sort(cands.begin(), cands.begin() + nc, [](const Cand& a, const Cand& b) {
+                    if (a.freq != b.freq) return a.freq < b.freq;
+                    return a.tok > b.tok;
+                });
+            }
+            std::fill(cpu_flag.begin(), cpu_flag.begin() + routes, 0);
+            const int take_n = std::min(nc, cpu_hybrid_groups);
+            for (int ci = 0; ci < take_n; ++ci) {
+                const int i = cands[(size_t) ci].route;
+                cpu_flag[(size_t) i] = 1;
+                cpu_ids[(size_t) n] = ids[i];
+                cpu_tok[(size_t) n] = i / k;
+                cpu_row[(size_t) n++] = i;
+            }
+        } else {
+            for (int i = 0; i < routes; ++i) {
+                bool take = cpu_flag[(size_t) i] != 0 && n < cpu_hybrid_groups;
+                if (take) {
+                    int reuse = 0;
+                    for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
+                    take = reuse == 1;  // keep multirow weight reuse on GPU
+                }
+                cpu_flag[(size_t) i] = take;
+                if (take) {
+                    cpu_ids[(size_t) n] = ids[i]; cpu_tok[(size_t) n] = i / k;
+                    cpu_row[(size_t) n++] = i;
+                }
+            }
+        }
+        if (n) {
+            try {
+                cpu->run_rows_bg(layer, x, n_embd, cpu_ids.data(), cpu_tok.data(),
+                                 cpu_row.data(), n, out, n_embd);
+            } catch (const std::exception& err) {
+                std::fprintf(stderr, "strata EXL3 CPU hybrid: %s; keeping rows on GPU\n", err.what());
+                std::fill(cpu_flag.begin(), cpu_flag.begin() + routes, 0);
+                return 0;
+            }
+        }
+        return n;
+    }
+    void cpu_hybrid_join(int n) {
+        if (n > 0) { cpu->run_rows_join(); cpu_rows += n; }
+    }
+    void cpu_buf_init(int64_t max_routes) {
+        cpu_flag.assign((size_t) max_routes, 0);
+        cpu_ids.assign((size_t) max_routes, 0);
+        cpu_tok.assign((size_t) max_routes, 0);
+        cpu_row.assign((size_t) max_routes, 0);
+    }
+    strata::kernels::Exl3ExpertStream* for_layer(int layer) const {
+        return layers.empty() ? stream : (layer >= 0 && (size_t) layer < layers.size() ? layers[(size_t) layer] : nullptr);
+    }
+};
+void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t tokens,
+                           int64_t k, float* out, int64_t layer);
+/// The session token path's pool (strata::core::PoolFn): one token's routed experts of the next layer.
+void drive_exl3_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
+                     int64_t k, float* out) {
+    Exl3Drive* t = (Exl3Drive*) user;
+    { const cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) std::fprintf(stderr, "strata generate: prior cuda error before the EXL3 pool: %s\n", cudaGetErrorString(e)); }
+    if (t->stream == nullptr) { std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float)); return; }
+    const int layer = t->cur_layer++;
+    if (t->routing != nullptr && layer >= 0 && layer < (int) strata::core::kCompiledGeometry.n_layers) {
+        const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
+        std::fwrite(rec, sizeof rec, 1, t->routing);
+        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
+        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
+        ++t->routing_calls;
+    }
+    if (t->cpu_hybrid_groups > 0) {
+        drive_exl3_pool_multi(user, x_f, ids, 1, k, out, layer);
+        return;
+    }
+    // ---- The CPU tier's rows (opt-in STRATA_EXL3_CPU_TIER): the stream refuses cache-full misses (zeroing their
+    // rows) and this computes them here, on the host, before the caller's combine reads `out`.  A CPU failure falls
+    // back to the GPU for exactly those rows - the tier must never break generation.
+    if (t->cpu != nullptr && k <= 64) {
+        uint8_t cpu_rows[64];
+        if (t->stream->run(layer, x_f, ids, (int) k, out, nullptr, cpu_rows)) {
+            int cids[64], ct[64], cr[64];
+            int n = 0;
+            for (int64_t i = 0; i < k; ++i)
+                if (cpu_rows[i] != 0) { cids[n] = ids[i]; ct[n] = 0; cr[n] = (int) i; ++n; }
+            if (n > 0) {
+                bool ok = true;
+                try {
+                    t->cpu->run_rows(layer, x_f, t->n_embd, cids, ct, cr, n, out, t->n_embd);
+                } catch (const std::exception& err) {
+                    std::fprintf(stderr, "strata generate: EXL3 cpu tier failed at layer %d (%s) - gpu fallback\n",
+                                 layer, err.what());
+                    ok = false;
+                }
+                if (!ok && t->stream->run(layer, x_f, cids, n, t->p_out.data(), nullptr))
+                    for (int j = 0; j < n; ++j)
+                        std::memcpy(out + (size_t) cr[j] * (size_t) n_embd,
+                                    t->p_out.data() + (size_t) j * (size_t) n_embd,
+                                    (size_t) n_embd * sizeof(float));
+                else if (!ok) {
+                    if (t->failed) *t->failed = true;
+                    for (int j = 0; j < n; ++j)
+                        std::memset(out + (size_t) cr[j] * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+                }
+                t->cpu_rows += n;
+            }
+            return;
+        }
+        // the stream itself failed: the shared failure handling
+        std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float));
+        if (t->failed) *t->failed = true;
+        std::fprintf(stderr, "strata generate: EXL3 expert stream failed at layer %d\n", layer);
+        return;
+    }
+    if (!t->stream->run(layer, x_f, ids, (int) k, out, nullptr)) {
+        if (t->failed) *t->failed = true;
+        std::memset(out, 0, (size_t) n_embd * (size_t) k * sizeof(float));
+        std::fprintf(stderr, "strata generate: EXL3 expert stream failed at layer %d\n", layer);
+    }
+}
+
+/// STRATA_EXL3_VERIFY_HITS=1: the stream serves a decode window's cached experts from a recorded graph on the device
+/// (VerifyHits::external_graph); without the switch nothing is set and the window's experts come from the pool.
+void configure_exl3_verify_graph(strata::core::VerifyHits& vh,
+                                 strata::kernels::Exl3ExpertStream* experts, int k) {
+    const char* flag = std::getenv("STRATA_EXL3_VERIFY_HITS");
+    if (!experts || !flag || !flag[0] || flag[0] == '0') return;
+    experts->enable_verify_graph(kExl3WindowMaxT, k);
+    auto& eg = vh.external_graph;
+    using Stream = strata::kernels::Exl3ExpertStream;
+    eg.user = experts;
+    eg.refresh = [](void* p, void* st) { ((Stream*) p)->refresh_verify_graph(st); };
+    eg.hits = [](void* p, int l, const float* x, const int32_t* ids, int t, int k, float* out,
+                 uint32_t ring, void* st) { ((Stream*) p)->verify_graph_hits(l, x, ids, t, k, out, ring, st); };
+    eg.publish = [](void* p, int l, const float* x, const int32_t* ids, int t, int k,
+                    float* mx, int32_t* mi, uint32_t* seq, uint32_t ring, void* st) {
+        ((Stream*) p)->verify_graph_publish(l, x, ids, t, k, mx, mi, seq, ring, st);
+    };
+    eg.skip = [](void* p) { return ((Stream*) p)->verify_graph_skip(); };
+    eg.copy_misses = [](void* p, const float* mapped, float* out, int routes, void* st) {
+        ((Stream*) p)->verify_graph_copy_misses(mapped, out, routes, st);
+    };
+    eg.begin_host = [](void* p, int l) { return ((Stream*) p)->verify_graph_begin_host(l); };
+    eg.end_host = [](void* p, int l) { ((Stream*) p)->verify_graph_end_host(l); };
+}
+
+// The zero-doorbell graph: with every routed expert of every layer in VRAM, a decode window's experts are planned
+// and run on the GPU from one recorded graph - no host doorbell per layer.  On by default wherever it can be used
+// (one RDNA3/RDNA4 GPU; enable_all_resident_graph and its per-window refresh refuse every other case, and a window
+// that finds an expert not resident takes the doorbell path).  The graph rounds each expert row to FP16 before the
+// sum, where the doorbell path sums FP32, so a greedy answer can pick another word at a near tie;
+// STRATA_EXL3_AR_GRAPH=0 turns it off.
+void configure_exl3_all_resident_graph(strata::core::VerifyHits& vh,
+                                       strata::kernels::Exl3ExpertStream* experts,
+                                       Exl3Drive& drive, int max_t, int k) {
+    if (!experts || drive.cpu != nullptr || vh.external_graph.user != nullptr)
+        return;
+    if (!strata::core::exl3_flag("STRATA_EXL3_AR_GRAPH", nullptr, true)) return;
+    if (!experts->enable_all_resident_graph(max_t, k)) return;
+    using Stream = strata::kernels::Exl3ExpertStream;
+    vh.exl3_ar.user = experts;
+    vh.exl3_ar.ready = [](void* p, void* st) { return static_cast<Stream*>(p)->refresh_all_resident_graph(st); };
+    vh.exl3_ar.launch = [](void* p, int l, const float* xm, const int32_t* ids, int n_tok, int k_top,
+                           float* parts_out, void* st) {
+        static_cast<Stream*>(p)->launch_all_resident_graph(l, xm, ids, n_tok, k_top, parts_out, st);
+    };
+}
+
+/// A decode window's pool (strata::core::PoolMultiFn): `tokens` x `k` routed expert rows of `layer`.
+void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t tokens,
+                           int64_t k, float* out, int64_t layer) {
+    auto* drive = (Exl3Drive*) user;
+    auto* experts = drive->for_layer((int) layer);
+    if (!experts || tokens <= 0 || tokens > INT32_MAX || k <= 0 || k > 64) {
+        if (drive->failed) *drive->failed = true;
+        if (drive->stream && tokens > 0 && k > 0)
+            std::memset(out, 0, (size_t) tokens * (size_t) k * (size_t) drive->n_embd * sizeof(float));
+        std::fprintf(stderr, "strata generate: EXL3 window failed at layer %lld\n", (long long) layer);
+        return;
+    }
+    static const bool kProf = [] {
+        const char* v = std::getenv("STRATA_EXL3_PROF");
+        return v && v[0] && v[0] != '0';
+    }();
+    if (experts->verify_graph_host_active())
+        experts->verify_graph_check((int) layer, x_f, ids, (int) tokens, (int) k);
+    if (kProf) drive->prof = true;
+    const Clock::time_point cb0 = kProf ? Clock::now() : Clock::time_point{};
+    auto prof_ms = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    const int64_t routes = tokens * k;
+    drive->routes_seen += routes;   // the CPU summary's denominator
+    const Clock::time_point t_full = kProf ? Clock::now() : Clock::time_point{};
+    // ---- The CPU tier's rows (opt-in STRATA_EXL3_CPU_TIER), OVERLAPPED: classify first (the refusal decision, no
+    // side effects), publish the CPU job on the pool's workers, then run the GPU part - staging, FFN, D2H of the
+    // admitted rows - while the CPU computes the refused ones, and join.  The two write disjoint rows of `out`.
+    bool ran = false;
+    if (drive->cpu_hybrid_groups > 0) {
+        const int n = drive->cpu_hybrid_start(experts, (int) layer, x_f, ids, (int) tokens, (int) k, out);
+        ran = experts->run_multi_complement((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr,
+                                            n ? drive->cpu_flag.data() : nullptr);
+        drive->cpu_hybrid_join(n);
+    } else if (drive->cpu != nullptr && routes <= (int64_t) drive->cpu_flag.size()) {
+        experts->classify((int) layer, ids, (int) tokens, (int) k, drive->cpu_flag.data());
+        int n = 0;
+        for (int64_t i = 0; i < routes; ++i)
+            if (drive->cpu_flag[(size_t) i] != 0) {
+                drive->cpu_ids[(size_t) n] = ids[i];
+                drive->cpu_tok[(size_t) n] = (int) (i / k);
+                drive->cpu_row[(size_t) n] = (int) i;
+                ++n;
+            }
+        if (n > 0) {
+            bool bg_ok = true;
+            try {
+                drive->cpu->run_rows_bg((int) layer, x_f, drive->n_embd, drive->cpu_ids.data(),
+                                        drive->cpu_tok.data(), drive->cpu_row.data(), n, out, drive->n_embd);
+            } catch (const std::exception& err) {
+                std::fprintf(stderr, "strata generate: EXL3 cpu tier failed to start at layer %lld (%s) - "
+                             "gpu fallback for its rows\n", (long long) layer, err.what());
+                bg_ok = false;
+            }
+            ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr,
+                                     drive->cpu_flag.data());
+            if (bg_ok) {
+                drive->cpu->run_rows_join();
+            } else {
+                // GPU fallback for exactly the refused rows: bounded (c, k=1) chunks into the preallocated
+                // buffers, then scatter
+                bool ok = true;
+                for (int64_t j = 0; j < n; ++j) {
+                    std::memcpy(drive->p_x.data() + (size_t) j * (size_t) drive->n_embd,
+                                x_f + (size_t) drive->cpu_tok[(size_t) j] * (size_t) drive->n_embd,
+                                (size_t) drive->n_embd * sizeof(float));
+                    drive->p_ids[(size_t) j] = drive->cpu_ids[(size_t) j];
+                }
+                for (int64_t j = 0; ok && j < n; j += kExl3ChunkTokens) {
+                    const int64_t c = std::min<int64_t>(kExl3ChunkTokens, n - j);
+                    if (!experts->run_multi((int) layer, drive->p_x.data() + (size_t) j * drive->n_embd,
+                                            drive->p_ids.data() + j, (int) c, 1, drive->p_out.data(), nullptr))
+                        ok = false;
+                    if (ok)
+                        for (int64_t q = 0; q < c; ++q)
+                            std::memcpy(out + (size_t) drive->cpu_row[(size_t) (j + q)] * (size_t) drive->n_embd,
+                                        drive->p_out.data() + (size_t) q * (size_t) drive->n_embd,
+                                        (size_t) drive->n_embd * sizeof(float));
+                }
+                if (!ok) {
+                    ran = false;
+                    for (int64_t j = 0; j < n; ++j)
+                        std::memset(out + (size_t) drive->cpu_row[(size_t) j] * (size_t) drive->n_embd, 0,
+                                    (size_t) drive->n_embd * sizeof(float));
+                }
+            }
+            drive->cpu_rows += n;
+        } else {
+            ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr);
+        }
+    } else {
+        ran = experts->run_multi((int) layer, x_f, ids, (int) tokens, (int) k, out, nullptr);
+    }
+    if (kProf) { drive->prof_primary_ms += prof_ms(t_full); ++drive->prof_primary_calls; }
+    if (!ran) {
+        if (drive->failed) *drive->failed = true;
+        // Let the verifier drain its wait kernels; the caller rejects this window via the failure latch.
+        if (drive->stream && tokens > 0 && k > 0)
+            std::memset(out, 0, (size_t) tokens * (size_t) k * (size_t) drive->n_embd * sizeof(float));
+        std::fprintf(stderr, "strata generate: EXL3 window failed at layer %lld\n", (long long) layer);
+    }
+    if (kProf) { drive->prof_cb_ms += prof_ms(cb0); ++drive->prof_cb; }
+}
+
+/// The pool of the EXL3 first-launch primer window (see its call in the serve path): zero rows, and NO call into the GPU
+/// runtime.  `user` is the embedding width.
+void exl3_prime_pool_multi(void* user, const float*, const int32_t*, int64_t tokens, int64_t k, float* out, int64_t) {
+    if (tokens > 0 && k > 0)
+        std::memset(out, 0, (size_t) tokens * (size_t) k * (size_t) *(const int64_t*) user * sizeof(float));
+}
+#endif   // STRATA_EXL3
 
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
@@ -4054,6 +4476,21 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+#if defined(STRATA_EXL3)
+        else if (a == "--exl3") {
+            o.exl3_dir = next("--exl3");
+            // The EXL3 path gets the native BF16 projections (the SSM gates, the router and the indexer are bf16 rows
+            // staged in the engine's own form on this path too); STRATA_EXL3_NATIVE_BF16=0 keeps the old path for an A/B.
+            const char* nb = std::getenv("STRATA_EXL3_NATIVE_BF16");
+            if (!(nb != nullptr && nb[0] == '0')) o.native_bf16 = true;
+        }
+        else if (a == "--ple-exl3") o.ple_exl3 = next("--ple-exl3");
+        else if (a == "--expert-ram-cache") {
+            const std::string v = next("--expert-ram-cache");
+            o.expert_ram_cache_mib = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_ram_cache_given = true;
+        }
+#endif
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -4189,6 +4626,7 @@ int main(int argc, char** argv) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache_given = true;
         }
         else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
             const size_t r = (size_t) (a.back() - '1');
@@ -4205,6 +4643,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill") {
             const std::string v = next("--prefill");
             o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
+            o.prefill_explicit = !o.prefill_auto;
             // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
             const char* env_max = std::getenv("STRATA_PREFILL_AUTO_MAX");
             const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
@@ -4522,6 +4961,28 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
+#if defined(STRATA_EXL3)
+    if (!o.exl3_dir.empty()) {   // an EXL3 process: its switches' defaults, before any engine code reads them (strata/core/exl3_flags.hpp)
+        strata::core::apply_exl3_defaults();
+#if defined(STRATA_USE_HIP)   // (Windows too: in the fork this block was Linux-only, so a Windows build ran without any of the fast defaults)
+        // --gpu has already selected the visible devices.  Do not assume a second card has the primary's architecture,
+        // or enable the RDNA defaults on CUDA.
+        int devices = 0;
+        bool measured = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+        for (int d = 0; measured && d < devices; ++d) {
+            cudaDeviceProp p{};
+            measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+                       strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
+        }
+        if (!measured) (void) cudaGetLastError();
+        // (the fork's Band-8 store and layer split are not in this port: always the native serial arm)
+        const auto defaults = strata::core::apply_exl3_fast_defaults(measured, /*native_serial=*/true);
+        if (!defaults.empty())
+            std::fprintf(stderr, "strata: Qwen EXL3 RDNA3/RDNA4 fast defaults enabled (%zu settings; explicit environment overrides win)\n",
+                         defaults.size());
+#endif
+    }
+#endif
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
         bool verify_device_plan = false;
@@ -4921,6 +5382,62 @@ int main(int argc, char** argv) {
             }
         } else (void) cudaGetLastError();
     }
+#endif
+#if defined(STRATA_EXL3)
+    const bool exl3_on = !o.exl3_dir.empty();   // --exl3: the weights and the routed experts come from an EXL3 model dir
+    // --expert-cache has different units for EXL3 (slots per layer): its request is kept for the EXL3 stream
+    const int exl3_cache_slots = o.expert_cache_given ? o.expert_cache : -1;
+    if (exl3_on) {
+        // What this port of the EXL3 fork does not carry: refused here, at second zero, never half-supported.
+        const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
+        const char* res_env = std::getenv("STRATA_EXL3_RESIDENT");
+        const char* kvg_env = std::getenv("STRATA_KV_GROW");
+        const char* refused =
+            !o.layer_split.empty() ? "--layer-split"
+            : o.batch > 0 ? "--batch"
+            : o.peer_device >= 0 ? "--peer-device (the two-GPU expert tier)"
+            : o.pipeline_windows > 0 ? "--pipeline-windows"
+            : o.vision ? "--vision"
+            : (o.kv_grow || (kvg_env != nullptr && kvg_env[0] != '\0' && kvg_env[0] != '0')) ? "--kv-grow"
+            : (!o.native_preset.empty() || !o.native_head_gguf.empty() || !o.native_dense_gguf.empty()) ? "GGUF native weights (--native ...)"
+            : (o.expert_cache_remote[0] != 0 || o.expert_cache_remote[1] != 0 || o.expert_cache_remote[2] != 0) ? "--expert-cache-deviceN"
+            : (band8 != nullptr && std::strcmp(band8, "0") != 0) ? "STRATA_QWEN_BAND8 (the Band-8 store)"
+            : (res_env != nullptr && std::strcmp(res_env, "peer") == 0) ? "STRATA_EXL3_RESIDENT=peer"
+            : (std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0) ? "STRATA_HC_REQ8"
+            : nullptr;
+        if (refused != nullptr) {
+            std::fprintf(stderr, "strata generate: --exl3 does not run with %s in this build (the EXL3 port: one GPU, one "
+                                 "sequence, decode windows)\n", refused);
+            return 2;
+        }
+        if (strata::core::kCompiledGeometry.family != strata::ModelFamily::Qwen4Exp) {
+            std::fprintf(stderr, "strata generate: --exl3 needs an engine built for the Qwen4 geometry (q4_lite)\n");
+            return 2;
+        }
+        if (o.spec > 0 || o.prefill_chunk > 0 || o.prefill_auto) {
+            if (const char* dense = std::getenv("STRATA_EXL3_DENSE");
+                dense && (std::strcmp(dense, "exl3") == 0 || std::strncmp(dense, "only:", 5) == 0)) {
+                std::fprintf(stderr, "strata generate: EXL3 windows need the default native dense projections; unset STRATA_EXL3_DENSE\n");
+                return 2;
+            }
+            // The window uses the same native BF16/GDN/QSA arithmetic as its single-token reference.
+            o.gr_native_mmvf = true;
+            o.native_bf16 = o.native_bf16_extra = true;
+            o.native_moe_combine = o.native_gdn = o.native_router = true;
+            o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        }
+        o.expert_cache = 0;
+        // EXL3's per-layer LRU owns replacement.  The GGUF adaptive tier requires its blob/residency tables.
+        o.adapt_every = 0; o.adapt_swaps = 0; o.adapt_async = 0;
+    }
+    if (const char* v = std::getenv("STRATA_EXL3_VERIFY_HITS"); v && v[0] && v[0] != '0') {
+        if (!exl3_on) {
+            std::fprintf(stderr, "strata generate: STRATA_EXL3_VERIFY_HITS needs --exl3 (one stage, one sequence)\n");
+            return 2;
+        }
+    }
+#else
+    constexpr bool exl3_on = false;
 #endif
     strata::core::set_coupled_draft(o.coupled_draft);
 #if defined(__linux__) && !defined(STRATA_GPU_METAL)
@@ -5402,6 +5919,14 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    if (exl3_on && o.prefill_auto) {
+        // EXL3 budgets owned prompt buffers before it fills its expert cache; there is no GGUF profile / cache loan to
+        // size an auto chunk from.  The requested ceiling is kept (never past the context) instead of falling to 2K.
+        o.prefill_auto = false;
+        o.prefill_chunk = std::min(o.prefill_chunk, o.max_context);
+        std::fprintf(stderr, "strata generate: EXL3 prefill auto: owned buffers for %lld tokens (no GGUF cache loan)\n",
+                     (long long) o.prefill_chunk);
+    } else
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
@@ -5648,6 +6173,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
     }
+#if defined(STRATA_EXL3)
+    if (!o.ple_exl3.empty()) {
+        if (!o.ple_gguf.empty() || o.no_ple) {
+            std::fprintf(stderr, "strata generate: choose one of --ple-gguf, --ple-exl3 and --no-ple\n");
+            return 2;
+        }
+        o.ple_gguf = o.ple_exl3;   // from here on o.ple_gguf is the n-gram table's path; o.ple_exl3 says its format (ple_open)
+    }
+#endif
     if (o.no_ple && !o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
         return 2;
@@ -5847,7 +6381,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
+    if (!exl3_on) {   // (--exl3: no pack, so no expert layout to load - its experts are the EXL3 stream's)
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -6059,8 +6593,8 @@ int main(int argc, char** argv) {
         const char* e = std::getenv("STRATA_PCIE_BALANCE");
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
-    if (!native_pack) {
+    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well (and --exl3 has its own experts)
+    if (!native_pack && !exl3_on) {
         // #2347: an NVFP4 / i-quant / Unsloth pack IS a native pack and runs on an AVX2 CPU (its rows have AVX2
         // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
         // native_experts.txt - a hand-written config pointing --pack at the wrong folder reads as "this CPU is too
@@ -6481,13 +7015,13 @@ int main(int argc, char** argv) {
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
-    uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    uint64_t pool_bytes = 0;   // (--exl3: no pack arena - Exl3Pack stages the dense tensors itself)
+    if (!exl3_on && !strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    if (const cudaError_t ce = exl3_on ? cudaSuccess : cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
         // #486: the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
@@ -6533,6 +7067,29 @@ int main(int argc, char** argv) {
         return s;
     };
     strata::core::WeightTable wt;
+#if defined(STRATA_EXL3)
+    std::unique_ptr<strata::core::Exl3Pack> exl3_pack;   // --exl3: the WeightTable's tensors come from the model's safetensors
+    if (exl3_on) {
+        exl3_pack = std::make_unique<strata::core::Exl3Pack>(o.exl3_dir);
+        if (!exl3_pack->build(wt, err, nullptr, 0, (int) g.n_layers)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: EXL3 %s: %zu roles, %.1f MiB EXL3 linears, %.1f MiB staged, in %.1f s\n",
+                     o.exl3_dir.c_str(), wt.all().size(), (double) exl3_pack->exl3_bytes() / (1 << 20),
+                     (double) exl3_pack->arena_bytes() / (1 << 20), load_s());
+        // GGUF parity for host RAM: the dense tensors are on the GPU now, so their host pages go back - only the expert
+        // tensors belong in the page cache (the expert stream stages from its own mappings).
+        // STRATA_EXL3_KEEP_DENSE_PAGES=1 is the A/B way back.
+        if (const char* keep = std::getenv("STRATA_EXL3_KEEP_DENSE_PAGES"); keep == nullptr || *keep == '\0' ||
+            std::strcmp(keep, "0") == 0) {
+            std::string drop_note;
+            const uint64_t dropped = exl3_pack->release_host_pages(drop_note);
+            std::fprintf(stderr, "strata generate: EXL3 released %.1f MiB of dense-tensor host pages (%s); the "
+                                 "expert tensors stay cached\n", (double) dropped / (1 << 20), drop_note.c_str());
+        }
+    } else
+#endif
     if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
@@ -6786,7 +7343,7 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (!ple_open(ple_table, o, err, pio)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6872,7 +7429,7 @@ int main(int argc, char** argv) {
                     pio.lock = false;
                     pio.keepalive_ms = 0;
                     std::string ram_err;
-                    if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                    if (ple_open(ple_table, o, ram_err, pio)) {
                         ple_auto_ram = true;
                         ple_lock_by_policy = ple_table.locked();
                         std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
@@ -6883,7 +7440,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
                                      ram_err.c_str());
                         pio = direct_pio;
-                        if (!ple_table.open(o.ple_gguf, err, pio)) {
+                        if (!ple_open(ple_table, o, err, pio)) {
                             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                             return 1;
                         }
@@ -6895,7 +7452,7 @@ int main(int argc, char** argv) {
                 pio.lock = !halo_ple_unlocked_mmap;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                if (ple_open(ple_table, o, ram_err, pio)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
@@ -6909,7 +7466,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
                     pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!ple_open(ple_table, o, err, pio)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -6938,7 +7495,7 @@ int main(int argc, char** argv) {
                     ple_table.close();
                     pio.mode = strata::kernels::PleIo::Mmap;
                     pio.keepalive_ms = 0;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!ple_open(ple_table, o, err, pio)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -6977,6 +7534,9 @@ int main(int argc, char** argv) {
         else if (pio.mode == strata::kernels::PleIo::Direct)
             std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
         if (!wire_ple(wt)) return 1;
+#if defined(STRATA_EXL3)
+        if (!o.ple_exl3.empty()) ple_consts_run = ple_table.consts();   // the hash constants the EXL3 table itself carries
+#endif
         ss.ple.consts = ple_consts_run;
         for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
             if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
@@ -7332,7 +7892,7 @@ int main(int argc, char** argv) {
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
-        if (o.expert_cache == 0) o.expert_cache = -1;
+        if (o.expert_cache == 0 && !exl3_on) o.expert_cache = -1;   // (--exl3: the GGUF cache stays off; the profile fills the EXL3 stream's slots)
         // Multi-GPU: STRATA_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
         // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
         // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
@@ -8936,7 +9496,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
-                              : !native_pack ? "it needs a native pack"
+                              : (!native_pack && !exl3_on) ? "it needs a native pack"   // (--exl3: the loader's native head and 16-bit embedding serve the drafter)
                               : o.draft_auto && (!split_devs.empty() || o.batch > 0) ? "--draft auto (both drafters) is for one card and one request at a time; --draft dflash2 runs on a layer split"
                               : o.pipeline_windows > 0 ? "it does not run beside --pipeline-windows (the MTP's speculative next window has no DFlash2 counterpart); --pipeline-windows 0"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
@@ -9089,6 +9649,14 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
+#if defined(STRATA_EXL3)
+    // --exl3: the loader's native output.weight is the head the decode windows and the draft layer read (a trellis head
+    // is refused by bind: the fork's dense multirow GEMV for it is not in this port)
+    if (exl3_on && (o.spec >= 2 || o.serve) && !native_head.bind(*wo, err)) {
+        std::fprintf(stderr, "strata generate: EXL3 output head: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
@@ -9384,7 +9952,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    for (bool again = true; again;) {
+    for (bool again = !exl3_on; again;) {   // (--exl3: no GGUF expert source - srcp stays null, the experts are the EXL3 stream's)
     again = false;
     if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
@@ -11050,6 +11618,238 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+#if defined(STRATA_EXL3)
+    // ---- --exl3: the routed experts' provider (ported from the EXL3 fork, one GPU; its peer tier, Band-8 store,
+    // layer split and prompt-path arena loan are not carried over).  Empty and untouched without --exl3.
+    Exl3Drive exl3_drive;
+    exl3_drive.failed = &drive.d.failed;
+    std::shared_ptr<strata::Exl3ResidentBacking> exl3_resident;
+    std::unique_ptr<strata::kernels::Exl3ExpertStream> exl3_stream;
+    std::unique_ptr<strata::kernels::cpu::Exl3CpuMoe> exl3_cpu;
+    // the CPU tier's registered pointers live in this model's mmaps: it must OUTLIVE the service
+    std::unique_ptr<strata::Exl3Model> exl3_cpu_model;
+    bool exl3_all_in_vram = false;
+    if (exl3_on) {
+        // The EXL3 stream keeps its own per-layer cache: `--expert-cache N` counts slots per layer there (the GGUF
+        // count is global because its blobs are one pool), `auto`/unset sizes it from the free VRAM after this
+        // instance's buffers, and 0 turns it off.
+        const int exl3_slots = exl3_cache_slots;
+        auto reserve_for = [&](const strata::core::SessionState& state, const strata::core::NativeHead& head) {
+            int device = 0;
+            (void) cudaGetDevice(&device);
+            const int64_t requested = device == 0 ? o.vram_reserve_mib
+                : std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_later_mib);
+            // The verify windows' graph capture (~40-380 MiB) is allocated after the expert sizing, so
+            // `--vram-reserve-mib 512` still leaves >= 512 MiB free at steady state.  The prompt path's own buffers
+            // (allocated after the cache, when it has no arena loan) are priced here as init will allocate them.
+            const int64_t graph_allowance = (device == 0 && o.serve) ? 384 : 0;
+            size_t reserve = (size_t) ((std::max<int64_t>(512, requested) + graph_allowance) << 20);
+            if (o.prefill_chunk > 0)
+                reserve += strata::prefill::Prefill::bytes_needed_owned(g, state, o.prefill_chunk, false);
+            if (!o.mtp.empty() && head.loaded() && mtp.device() == device)
+                reserve += mtp.bind_bytes(head.row_bytes(), n_vocab);
+            return reserve;
+        };
+        if ((exl3_slots < 0 || exl3_slots >= g.n_expert) &&
+            !strata::core::exl3_flag("STRATA_EXL3_FORCE_RESIDENT", nullptr, false)) {
+            try {
+                strata::Exl3Model vram_probe(o.exl3_dir);
+                size_t per_slot = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const std::string b = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.";
+                    for (const char* p : {"gate_proj", "up_proj", "down_proj"}) {
+                        const auto L = vram_probe.linear(b + p);
+                        per_slot += (size_t) L.ki * (size_t) L.nj * (2u * L.words()) +
+                                    (size_t) (L.in() + L.out()) * sizeof(uint16_t);
+                    }
+                }
+                size_t free0 = 0, total0 = 0;
+                if (per_slot > 0 && cudaMemGetInfo(&free0, &total0) == cudaSuccess) {
+                    const size_t rsv0 = reserve_for(ss, native_head) + (128ull << 20);
+                    const size_t all_exp_b = per_slot * (size_t) g.n_expert;
+                    if (free0 > rsv0 + all_exp_b) {
+                        exl3_all_in_vram = true;
+                        std::fprintf(stderr, "strata generate: all %lldx%lld routed experts (%.2f GiB) fit in primary "
+                                             "GPU VRAM within reserve -> keeping 100%% in VRAM (0 GiB RAM expert arena)\n",
+                                     (long long) g.n_layers, (long long) g.n_expert,
+                                     (double) all_exp_b / 1073741824.0);
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        // STRATA_EXL3_RESIDENT=all: every routed expert in one pinned RAM arena (no runtime file tier)
+        const char* res = std::getenv("STRATA_EXL3_RESIDENT");
+        if (!exl3_all_in_vram && res && res[0] && std::strcmp(res, "0") != 0) {
+            if (std::strcmp(res, "all") != 0 || (o.expert_ram_cache_given && o.expert_ram_cache_mib != 0)) {
+                std::fprintf(stderr, "strata generate: the EXL3 resident backing needs STRATA_EXL3_RESIDENT=all and "
+                                     "--expert-ram-cache 0\n");
+                return 2;
+            }
+            std::vector<strata::Exl3ResidentBacking::Group> groups;
+            for (int l = 0; l < g.n_layers; ++l) for (int e = 0; e < g.n_expert; ++e) {
+                const auto b = "model.language_model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+                groups.push_back({l, e, {b + ".gate_proj", b + ".up_proj", b + ".down_proj"}});
+            }
+            try {
+                exl3_resident = strata::Exl3ResidentBacking::create(o.exl3_dir, groups);
+                auto options = strata::kernels::exl3_resident_host_options(exl3_resident->required_bytes({}));
+                const int load_thr = options.load_threads;
+                options.progress = [](size_t done, size_t total) {
+                    std::fprintf(stderr, "strata generate: resident EXL3 load %zu/%zu experts\n", done, total);
+                };
+                const auto res_t0 = std::chrono::steady_clock::now();
+                exl3_resident->activate({}, std::move(options));
+                const double res_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - res_t0).count();
+                const double gib = exl3_resident->stats().locked_bytes / 1073741824.0;
+                const double reg_gib = exl3_resident->gpu_registered_bytes() / 1073741824.0;
+                const std::string reg_note = exl3_resident->gpu_register_note();
+                std::fprintf(stderr, "strata generate: resident EXL3 full arena: %.2f GiB committed (%.2f GiB GPU-registered%s%s) in %.2f s "
+                                     "(%.2f GiB/s, %d threads); no runtime file tier\n",
+                             gib, reg_gib, reg_note.empty() ? "" : ": ", reg_note.c_str(),
+                             res_s, res_s > 0.0 ? (gib / res_s) : 0.0, load_thr);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "strata generate: %s\n", ex.what());
+                return 1;
+            }
+        }
+        // `--expert-ram-cache`: OFF BY DEFAULT (measured 0.0% hits on the development machine: the misses were
+        // first-time experts).  `auto` = a quarter of what the host reports as available, capped at 4 GiB.
+        size_t exl3_ram = 0;
+        {
+            int mib = o.expert_ram_cache_given ? o.expert_ram_cache_mib : 0;
+            if (mib < 0) {
+                strata::core::detail::HostMemory hm;
+                const bool known = strata::core::detail::host_available_memory(hm);
+                mib = known ? (int) std::min<uint64_t>(hm.available / 4 / (1ull << 20), 4096) : 0;
+                if (known && hm.available < (uint64_t) 8 << 30) mib = 0;   // under 8 GiB free: leave it alone
+            }
+            exl3_ram = (size_t) std::max(0, mib) << 20;
+        }
+        // An auto-sized cache (`--expert-cache auto`) under a named chunk (`--prefill N`) in serve: the prompt path will
+        // borrow the arena's tail ranks for its buffers (the EXL3 loan, set up with the prompt path below), so the
+        // stream may size the cache without holding those bytes back a second time.  Same conditions as the loan's.
+        const bool main_auto_loan = o.serve && exl3_slots < 0 && o.prefill_explicit && o.prefill_chunk > 0 &&
+            !exl3_all_in_vram && !o.no_prefill_borrow && !o.prefill_head_alias &&
+            strata::core::exl3_flag("STRATA_EXL3_PREFILL_BORROW", nullptr, true);
+        const size_t main_loan_bytes = main_auto_loan
+            ? (size_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, false) : 0;
+        try {
+            exl3_stream = std::make_unique<strata::kernels::Exl3ExpertStream>(
+                o.exl3_dir, (int) g.n_embd, (int) g.n_layers, exl3_slots, nullptr, exl3_ram, reserve_for(ss, native_head),
+                0, (int) g.n_layers, /*prefill_tokens=*/(int) o.prefill_chunk, "model.language_model.layers.", exl3_resident,
+                main_loan_bytes);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "strata generate: EXL3 expert stream: %s\n", ex.what());
+            return 1;
+        }
+        exl3_drive.stream = exl3_stream.get();
+        exl3_drive.n_embd = g.n_embd;
+        exl3_drive.layers.assign((size_t) g.n_layers, exl3_stream.get());
+        std::fprintf(stderr, "strata generate: EXL3 expert stream ready (%d slots/layer, %.2f GiB device; "
+                             "%d host slots/layer, %.2f GiB RAM)\n",
+                     exl3_stream->slots_per_layer(), (double) exl3_stream->bytes() / (double) (1ull << 30),
+                     exl3_stream->ram_slots_per_layer(), (double) exl3_stream->ram_bytes() / (double) (1ull << 30));
+        // ---- --expert-profile on the EXL3 cache (the same profile.bin as the GGUF fill): each layer's hottest pairs
+        // land in its free slots now, instead of admitting on first use.  Initial state only - the LRU keeps adapting.
+        // (With `--expert-cache 0` there is no slot to fill: the fork ended here with "the warmup fill needs a slot cache".)
+        if (!o.expert_profile.empty() && exl3_stream->slots_per_layer() > 0) {
+            int64_t prefilled = 0, fill_bytes = 0;
+            const auto fill_t0 = std::chrono::steady_clock::now();
+            std::string ferr;
+            const bool fill_ok = exl3_stream->warmup_fill(profile, &prefilled, &fill_bytes, ferr);
+            const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
+            if (!fill_ok) {
+                std::fprintf(stderr, "strata generate: the EXL3 profile fill failed: %s\n", ferr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: EXL3 cache pre-filled %lld pairs (%.2f GiB) from %s in %.1f s "
+                                 "(%.0f MB/s); slot verified\n",
+                         (long long) prefilled, (double) fill_bytes / (double) (1ull << 30),
+                         o.expert_profile.c_str(), fill_s,
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        } else if (exl3_stream->slots_per_layer() > 0 &&
+                   strata::core::exl3_flag("STRATA_EXL3_UNIFORM_WARMUP", nullptr, true)) {
+            std::vector<std::pair<int32_t, int32_t>> uniform_prof;
+            uniform_prof.reserve((size_t) g.n_layers * (size_t) g.n_expert);
+            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
+                for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
+                    uniform_prof.emplace_back(l, e);
+            int64_t prefilled = 0, fill_bytes = 0;
+            const auto fill_t0 = std::chrono::steady_clock::now();
+            std::string ferr;
+            const bool fill_ok = exl3_stream->warmup_fill(uniform_prof, &prefilled, &fill_bytes, ferr);
+            const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
+            if (!fill_ok) {
+                std::fprintf(stderr, "strata generate: the EXL3 uniform cache pre-fill failed: %s\n", ferr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: EXL3 primary cache pre-filled %lld pairs (%.2f GiB, uniform order) "
+                                 "in %.1f s (%.0f MB/s); slot verified\n",
+                         (long long) prefilled, (double) fill_bytes / (double) (1ull << 30), fill_s,
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        }
+        // ---- The CPU expert tier (opt-in STRATA_EXL3_CPU_TIER=1): with the VRAM cache FULL, a miss is COMPUTED on the
+        // CPU by the ported exllamav3 kernels instead of evicting a hot expert - the GGUF engine's overflow policy.
+        // Registration walks every layer's experts once (raw pointers into the active backing - or the mmap when
+        // there is none; nothing is read yet).  With every routed expert in VRAM the tier never receives a miss.
+        if (const char* ct = std::getenv("STRATA_EXL3_CPU_TIER");
+            ct && ct[0] && ct[0] != '0' && exl3_stream->slots_per_layer() < (int) g.n_expert) {
+            if (strata::kernels::cpu::Exl3CpuMoe::supported()) {
+                const auto cpu_t0 = std::chrono::steady_clock::now();
+                try {
+                    exl3_cpu = std::make_unique<strata::kernels::cpu::Exl3CpuMoe>();
+                    exl3_cpu_model = std::make_unique<strata::Exl3Model>(o.exl3_dir, exl3_resident);
+                    strata::Exl3Model& cpu_model = *exl3_cpu_model;
+                    std::vector<strata::kernels::cpu::Exl3CpuMatrix> gs, us, ds;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        gs.resize((size_t) g.n_expert);
+                        us.resize((size_t) g.n_expert);
+                        ds.resize((size_t) g.n_expert);
+                        for (int64_t e = 0; e < g.n_expert; ++e) {
+                            const std::string base = "model.language_model.layers." + std::to_string(l) +
+                                                     ".mlp.experts." + std::to_string(e);
+                            auto fill = [](const strata::Exl3Linear& L, strata::kernels::cpu::Exl3CpuMatrix& M) {
+                                M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
+                                M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = L.frac != 0;
+                                // The physical layout tag MUST travel with the pointers (add_layer() refuses a layout
+                                // this CPU has no kernels for, before any byte is decoded).
+                                M.layout = L.layout == strata::Exl3TrellisLayout::Band8
+                                               ? strata::kernels::cpu::Exl3CpuTrellisLayout::Band8
+                                               : strata::kernels::cpu::Exl3CpuTrellisLayout::Native;
+                            };
+                            fill(cpu_model.linear(base + ".gate_proj"), gs[(size_t) e]);
+                            fill(cpu_model.linear(base + ".up_proj"), us[(size_t) e]);
+                            fill(cpu_model.linear(base + ".down_proj"), ds[(size_t) e]);
+                        }
+                        exl3_cpu->add_layer((int) l, gs.data(), us.data(), ds.data(), (int) g.n_expert);
+                    }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "strata generate: EXL3 cpu tier: %s\n", ex.what());
+                    return 1;
+                }
+                exl3_drive.cpu = exl3_cpu.get();
+                exl3_drive.cpu_buf_init(8 * 64);   // worst verify window; no callback allocations
+                if (const char* hybrid = std::getenv("STRATA_EXL3_CPU_HYBRID"))
+                    exl3_drive.cpu_hybrid_groups = std::max(0, std::min(8, std::atoi(hybrid)));
+                if (const char* min_misses = std::getenv("STRATA_EXL3_CPU_HYBRID_MIN_MISSES"))
+                    exl3_drive.cpu_hybrid_min_misses = std::max(1, std::min(64, std::atoi(min_misses)));
+                exl3_drive.fallback_buf_init(8 * 64, g.n_embd);
+                const auto st = exl3_cpu->stats();
+                const char* budget_env = std::getenv("STRATA_EXL3_CPU_CACHE_MIB");
+                std::fprintf(stderr, "strata generate: EXL3 cpu tier ready: %lld layers x %lld experts registered "
+                                     "in %.1f s (isa tier %d; repack cache budget %s MiB; STRATA_EXL3_CPU_* envs tune it)\n",
+                             (long long) g.n_layers, (long long) g.n_expert,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - cpu_t0).count(),
+                             st.isa, budget_env != nullptr ? budget_env : "16384");
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_EXL3_CPU_TIER=1 but this CPU cannot run the "
+                                     "tier - keeping the evict-and-admit policy\n");
+            }
+        }
+    }
+#endif
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
@@ -11296,6 +12096,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         drive.routing = routing;
+#if defined(STRATA_EXL3)
+        exl3_drive.routing = routing;
+#endif
     }
     strata::core::PoolFn pool_fn = o.no_pool ? nullptr : &drive_pool;
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
@@ -11303,6 +12106,12 @@ int main(int argc, char** argv) {
     strata::core::HitFn hit_fn =
         (o.no_pool || o.expert_cache <= 0) ? nullptr : &strata::core::expert_hit_run;
     void* pool_user = o.no_pool ? nullptr : (void*) &drive;
+#if defined(STRATA_EXL3)
+    if (exl3_on) {   // the session token path asks the EXL3 stream for its routed experts (the GGUF hit hook stays off: no cache)
+        pool_fn = &drive_exl3_pool;
+        pool_user = (void*) &exl3_drive;
+    }
+#endif
     std::fprintf(stderr, "strata generate: %d expert-pool workers%s%s\n", pool.workers(),
                  pool.host_works() ? " + the host thread" : "",
                  o.no_pool ? " (UNUSED: --no-pool)" : "");
@@ -11362,6 +12171,9 @@ int main(int argc, char** argv) {
     // 0.514 ms of CPU work per layer.  A per-layer CPU expert pool cannot be hidden behind a strictly serial
     // residual chain; the CPU term is answered by Phase 3's VRAM expert cache, not by this pipeline.
 
+#if defined(STRATA_EXL3)
+    if (exl3_on) { strata::kernels::exl3_gemv_reserve(8192, 262144); strata::kernels::exl3_shared_reserve((int) g.n_ff); }   // before capture
+#endif
     // ---- the graphs
     strata::core::SessionGraphs gr;
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
@@ -11434,7 +12246,9 @@ int main(int argc, char** argv) {
     // At `pos == 0` that is `session_zero`, which is the reference's own initial condition - the embedding
     // broadcast to all `hc` streams.  After that `session_zero` would also wipe the recurrence, so the
     // broadcast is done directly.  Getting this wrong is invisible for exactly one token.
-    void* token_stream = o.stream_token ? main_cs : nullptr;
+    // (--exl3: the dense head is a native tensor - `native_mmvq` requires an explicit stream - so it runs on the
+    // session stream even without --stream-token)
+    void* token_stream = (o.stream_token || exl3_on) ? main_cs : nullptr;
     auto put_input = [&](int64_t tok, int64_t pos) -> bool {
         if (!strata::core::embed_row(wt, g, tok, d_emb, token_stream, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -12698,7 +13512,7 @@ int main(int argc, char** argv) {
         const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_BATCH");
         return v != nullptr && v[0] == '1';
     }();
-    const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
+    const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool && !exl3_on;   // (--exl3: no GGUF blobs for the pool: the prompt path does not share with it)
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
         (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
 #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
@@ -13721,6 +14535,58 @@ int main(int argc, char** argv) {
                          (long long) mtp_room_min, (long long) mtp_room_min, mtp.device(),
                          (unsigned long long) (mtp.experts_bytes() >> 20), mtp_room_slots);
         }
+#if defined(STRATA_EXL3)
+        // ---- the EXL3 arena loan (ported from the EXL3 fork; STRATA_EXL3_PREFILL_BORROW=0 turns the arena off): the
+        // prompt path's buffers are the arena's TAIL RANKS (lend_tail) instead of an allocation of their own, and every
+        // window / decode boundary gives them back (restore_tail) - the lifecycle of the GGUF cache loan below (lend /
+        // refill), one participant wide.  Decided ONCE, here, BEFORE init_prompt_paths carves anything: a loan opened
+        // after the carve would hand the prompt path ranks whose bytes the cache still owns.  Only a chunk the operator
+        // NAMED (--prefill N: an auto chunk is not sized for this cache) on the one stream this port has; every other
+        // case, and any refusal below, keeps owned buffers - except a cache that was auto-sized counting on the loan:
+        // owned buffers would then exceed its budget, so that start ends instead.
+        struct Exl3Loan {
+            strata::kernels::Exl3ExpertStream* stream = nullptr;
+            strata::prefill::Prefill* pf = nullptr;
+            int ranks = 0;             // the FIXED chunk-sized loan, reopened as it is for every batched read
+            int64_t chunk = 0;
+        } exl3_loan;
+        if (exl3_on && o.prefill_explicit && o.prefill_chunk > 0 && !o.no_prefill_borrow && !o.prefill_head_alias &&
+            borrow == nullptr && pf_parts.empty() && exl3_stream != nullptr && exl3_stream->loan_available()) {
+            // what init and relayout carve: no expert source (src = false), the default tail
+            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, false);
+            const uint64_t rb = exl3_stream->loan_rank_bytes();
+            const int64_t ranks = rb > 0 ? (int64_t) ((need + rb - 1) / rb) : 0;   // exact ceil
+            if (ranks >= 1 && ranks <= exl3_stream->loan_max_ranks()) {
+                // (an active loan with nothing saved is still a loan: loan_active, not the saved list's size)
+                const auto first = exl3_stream->lend_tail((int) ranks);
+                if (first.address != nullptr) {
+                    exl3_loan = {exl3_stream.get(), &sp, (int) ranks, o.prefill_chunk};
+                    borrow = first.address;
+                    borrow_bytes = first.bytes;
+                    std::fprintf(stderr, "strata serve: EXL3 prompt path borrows %lld of the arena's %d ranks "
+                                         "(%.2f GiB) for %lld-token chunks; %d active ranks while lent\n",
+                                 (long long) ranks, exl3_stream->slots_per_layer(),
+                                 (double) first.bytes / 1073741824.0, (long long) o.prefill_chunk,
+                                 exl3_stream->loan_active_ranks());
+                } else {
+                    std::fprintf(stderr, "strata serve: EXL3 prompt path: the loan was refused (a stream drain "
+                                         "failed); owned buffers\n");
+                }
+            } else {
+                std::fprintf(stderr, "strata serve: EXL3 prompt path: a %lld-token chunk needs %lld ranks of %d; "
+                                     "owned buffers\n", (long long) o.prefill_chunk, (long long) ranks,
+                             exl3_stream->loan_max_ranks());
+            }
+        }
+        if (exl3_stream && exl3_stream->auto_sized_for_loan() && exl3_loan.stream == nullptr) {
+            std::fprintf(stderr, "strata serve: loan-sized EXL3 cache could not open its prompt loan; "
+                                 "restart with --no-prefill-borrow or a smaller explicit --expert-cache\n");
+            return 1;
+        }
+        const bool exl3_loan_on = exl3_loan.stream != nullptr;
+#else
+        constexpr bool exl3_loan_on = false;
+#endif
         bool any_loan = borrow != nullptr;
         for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
         if (nib::any_on()) {
@@ -13755,7 +14621,7 @@ int main(int argc, char** argv) {
                                  "buffers: %s\n", (long long) o.prefill_chunk, room.c_str());
         }
         if (any_loan) {
-            if (borrow != nullptr)
+            if (borrow != nullptr && !exl3_loan_on)   // (the EXL3 arena loan said its own line above)
                 std::fprintf(stderr, "strata serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)\n",
                              (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
             for (size_t i = 1; i < pf_parts.size(); ++i)   // one loan per stage, from that stage's own cache
@@ -13838,6 +14704,9 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill* room_path = nullptr;
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
             room_path = nullptr;
+#if defined(STRATA_EXL3)
+            if (exl3_on) sp.set_exl3_experts(exl3_stream.get());   // the prompt chunks' routed experts come from the EXL3 stream
+#endif
 #ifdef STRATA_WITH_LOOP
             if (multi_gpu && !stages.empty()) {   // --loop-adapter, a cut inside the core: the paths read a chunk's visits in turn
                 std::vector<int64_t> sbeg{0};
@@ -13949,6 +14818,11 @@ int main(int argc, char** argv) {
         mem_mark("before the prompt path init");
         for (;;) {
             const int r = init_prompt_paths();
+#if defined(STRATA_EXL3)
+            // a stepped-down init carved a smaller T_max than the EXL3 loan was sized for: relayout must never ask for
+            // more than that (the loan's ranks still cover it - sizes only shrank, and the loan is never re-sized)
+            if (r == 0 && exl3_loan.stream != nullptr) exl3_loan.chunk = o.prefill_chunk;
+#endif
             if (r == 0) break;
             int64_t next = 0;
             for (const int64_t c : kStepChunks)
@@ -13965,7 +14839,7 @@ int main(int argc, char** argv) {
                 sp.reset();
                 (void) cudaGetLastError();
                 o.prefill_chunk = next;
-                if (any_loan) {                  // smaller loans for the smaller chunk
+                if (any_loan && !exl3_loan_on) {                  // smaller loans for the smaller chunk  (the EXL3 arena loan keeps its size: a smaller chunk only carves less of the same ranks)
                     for (PfPart& p : pf_parts)
                         if (p.first >= 0) {
                             p.first = (int32_t) (p.cache->slots() - part_slots(p, next));
@@ -14094,6 +14968,21 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+#if defined(STRATA_EXL3)
+        if (exl3_on) {   // --exl3: no GGUF residency table - the windows' routed experts come from the EXL3 stream (the pool below)
+            vh = strata::core::VerifyHits{};
+            vh.external_experts = true;
+            // the stream's workspaces and both graph providers hold a window of at most kExl3WindowMaxT tokens (the fork's
+            // kVerifyMaxT; upstream's may be wider), so a wider window is refused here, never grown inside a callback
+            if (o.spec > kExl3WindowMaxT) {
+                std::fprintf(stderr, "strata generate: --exl3 runs decode windows of at most %d tokens (--spec %d after the drafters' "
+                                     "widening; lower --spec, --suffix-draft or the lookup chain)\n", kExl3WindowMaxT, o.spec);
+                return 2;
+            }
+            configure_exl3_verify_graph(vh, exl3_stream.get(), (int) ss.k);
+            configure_exl3_all_resident_graph(vh, exl3_stream.get(), exl3_drive, kExl3WindowMaxT, (int) ss.k);
+        }
+#endif
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
         // (--split-device 0: the second stage on this GPU, sharing its weights, session and cache - the A/B.)
@@ -14612,9 +15501,16 @@ int main(int argc, char** argv) {
             }
         }
         // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
+#if defined(STRATA_EXL3)
+        // (--exl3: the windows' experts are the EXL3 stream's - one arithmetic, so the invariant pool is the same one)
+        const strata::core::PoolMultiFn win_pool_fn = exl3_on ? &drive_exl3_pool_multi : n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
+        const strata::core::PoolMultiFn invariant_win_pool_fn = exl3_on ? &drive_exl3_pool_multi : n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
+        void* const win_pool_user = exl3_on ? (void*) &exl3_drive : n_stages > 1 ? (void*) &split_drive : (void*) &drive;
+#else
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         const strata::core::PoolMultiFn invariant_win_pool_fn = n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
+#endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
@@ -15738,7 +16634,7 @@ int main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr || exl3_on);   // (--exl3: the 16-bit embedding table is gathered in Prefill::draft_kv)
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -16320,6 +17216,7 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+            if (exl3_on) return true;   // --exl3: the stream's per-layer LRU owns replacement; the GGUF tier has no tables here
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
@@ -17165,8 +18062,14 @@ int main(int argc, char** argv) {
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
             // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
             // disjoint by construction (remote_experts.cpp skips any pair a stage already claimed), so they add.
+#if defined(STRATA_EXL3)
+            // (--exl3: the stream's per-layer slots and device bytes are the GPU expert tier)
+            const int64_t slots_primary = exl3_stream ? (int64_t) exl3_stream->slots_per_layer() * g.n_layers : (int64_t) xcache.slots();
+            const int64_t mib_primary = exl3_stream ? (int64_t) (exl3_stream->bytes() >> 20) : (int64_t) (xcache.bytes() >> 20);
+#else
             const int64_t slots_primary = (int64_t) xcache.slots();
             const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
+#endif
             int64_t slots_all = slots_primary, mib_all = mib_primary;
             for (const auto& st : stages) {
                 slots_all += (int64_t) st->cache.slots();
@@ -17351,6 +18254,49 @@ int main(int argc, char** argv) {
         // changes nothing a request can see: the windows write K/V cells 0..T-1 and the recurrent state of the session, and session_zero() below zeroes the session exactly as a request
         // that reuses nothing does (the engine's state after session_init); no checkpoint, conversation entry, RNG draw, policy sample or statistic is touched (the policy's observe_*
         // calls live in the decode loop); the expert cache may page in what the dummy token routes to (speed only).  STRATA_WINDOW_WARM=0: off (research switch).
+#if defined(STRATA_EXL3) && defined(STRATA_USE_HIP) && defined(_WIN32)
+        // ---- EXL3 on Windows HIP: THE PROCESS'S FIRST WINDOW LAUNCH MUST NOT NEED THE GPU FOR ITS DOORBELLS.
+        // The first launch of a window graph is slow in the runtime (measured: 5.9 ms, against 1.0 - 1.9 ms for every later
+        // one), and when the GPU reaches the first doorbell before that call has finished (measured at 1M context: the
+        // doorbell 2.4 ms after the launch began in every start that hung, about 5 ms in every start that did not), the
+        // call stays inside the runtime until the window's wait kernels are released - and while it is in there NO other
+        // stream of the process is served (a 16-byte copy on the idle staging stream did not run either).  A GGUF window
+        // does not care: its doorbells are served by the CPU (which is why the launch runs on a helper thread at all).  An
+        // EXL3 doorbell with a cache miss runs the missing experts on the GPU, on the expert stream: that work never
+        // starts, the flag is never raised, the launch never returns.  So the first launch is done here, by a one-token
+        // dummy window whose pool returns zero rows without touching the GPU; like the warm-up below it changes nothing a
+        // request can see (the session is zeroed after it; the expert stream admits nothing).  Not without --exl3.
+        // STRATA_EXL3_LAUNCH_PRIME=0: off.
+        if (exl3_on && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+            static const bool prime = [] { const char* v = std::getenv("STRATA_EXL3_LAUNCH_PRIME"); return v == nullptr || v[0] != '0'; }();
+            if (prime) {
+                const Clock::time_point p0 = Clock::now();
+                int pt = 1;
+                { const auto lm = lookup_size_mask(o); while (pt < o.spec && !lm.has(pt)) ++pt; }
+                std::vector<int32_t> ptok((size_t) pt, 1), pout((size_t) pt + 1, 0);
+                std::string perr;
+                bool no_vram = false;
+                int64_t embd = g.n_embd;
+                if (!ver.prepare(pt, no_vram, perr)) {
+                    if (!no_vram) exit_if_gpu_fatal(perr);
+                    std::fprintf(stderr, "strata serve: EXL3 first-launch primer skipped: %s\n", perr.empty() ? "no VRAM for the window graph" : perr.c_str());
+                } else if (!ver.run(pt, ptok.data(), 0, &exl3_prime_pool_multi, (void*) &embd, pout.data(), perr)) {
+                    std::fprintf(stderr, "strata serve: EXL3 first-launch primer failed: %s\n", perr.c_str());
+                    std::fflush(stderr);
+                    exit_if_gpu_fatal(perr);
+                } else {
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                    cudaStreamSynchronize(main_stream);
+                    std::fprintf(stderr, "strata serve: EXL3 first-launch primer: one %d-token window served without the GPU in %.0f ms (STRATA_EXL3_LAUNCH_PRIME=0: off)\n",
+                                 pt, std::chrono::duration<double, std::milli>(Clock::now() - p0).count());
+                }
+                std::fflush(stderr);
+                drive.d.layers = 0;
+                drive.d.experts = 0;
+                drive.d.failed = false;
+            }
+        }
+#endif
         {
             // #6171: not while STRATA_ROUTE_PRIOR is on (the dummy token's paged-in experts would bias the first request's routing); STRATA_WINDOW_WARM=1 forces it
             static const bool warm_off = [] {
@@ -22069,6 +23015,26 @@ int main(int argc, char** argv) {
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
+#if defined(STRATA_EXL3)
+                // the EXL3 arena loan: restored BEFORE any window or decode reads.  The borrower's streams first (a
+                // completed read is drained already, a cancelled one may not be); restore_tail then refills the saved
+                // experts and publishes.  A failed restore has invalidated the cache and closed the loan: the caller
+                // must not go on decoding, and does not (ERR + return 1).
+                if (exl3_loan.stream != nullptr && exl3_loan.stream->loan_active()) {
+                    if (!exl3_loan.pf->sync_streams(e)) return false;
+                    const auto t_ex = Clock::now();
+                    if (!exl3_loan.stream->restore_tail()) {
+                        e = "prefill: restoring the EXL3 loan's ranks failed (the expert cache was invalidated)";
+                        return false;
+                    }
+                    const double ms_ex = std::chrono::duration<double, std::milli>(Clock::now() - t_ex).count();
+                    static bool said = false;
+                    if (trace || !said)
+                        std::fprintf(stderr, "strata %s: EXL3 loan restored %d ranks in %.1f ms%s\n", trace ? "trace" : "serve",
+                                     exl3_loan.ranks, ms_ex, trace ? "" : " (said once; STRATA_TRACE says every one)");
+                    said = true;
+                }
+#endif
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
                 if (n_parts > 1 && !refill_serial) {
@@ -22095,6 +23061,23 @@ int main(int argc, char** argv) {
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+#if defined(STRATA_EXL3)
+                // the EXL3 arena loan: the FIXED chunk-sized loan, reopened exactly as the start sized it - no sizing per
+                // request (a short one uses less of it, a longer one reads in chunks of it), so the same address comes
+                // back every time and relayout re-carves the layout in it (relayout waits for the prompt path's streams)
+                if (exl3_loan.stream != nullptr && !exl3_loan.stream->loan_active()) {
+                    const auto t_ex = Clock::now();
+                    const auto re = exl3_loan.stream->lend_tail(exl3_loan.ranks);
+                    if (re.address == nullptr) {
+                        e = "prefill: the EXL3 loan could not reopen its ranks (a stream drain failed)";
+                        return false;
+                    }
+                    if (!exl3_loan.pf->relayout(exl3_loan.chunk, re.address, re.bytes, e)) return false;
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: EXL3 loan reopened %d ranks for %lld tokens in %.1f ms\n", exl3_loan.ranks,
+                                     (long long) tokens, std::chrono::duration<double, std::milli>(Clock::now() - t_ex).count());
+                }
+#endif
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -23328,6 +24311,9 @@ int main(int argc, char** argv) {
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
+#if defined(STRATA_EXL3)
+            const auto exl3_profile_before = exl3_drive.profile_snapshot();   // STRATA_EXL3_PROF=1: this request's expert callbacks
+#endif
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run;
@@ -24979,6 +25965,9 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if defined(STRATA_EXL3)
+            exl3_drive.profile_request(exl3_profile_before);
+#endif
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
@@ -25794,7 +26783,10 @@ int main(int argc, char** argv) {
         }
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
-        if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        if (!multi_gpu && !o.no_pool && !exl3_on) prefill.set_cpu_pool(&pool);
+#if defined(STRATA_EXL3)
+        if (exl3_on) prefill.set_exl3_experts(exl3_stream.get());
+#endif
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -25974,6 +26966,9 @@ int main(int argc, char** argv) {
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+#if defined(STRATA_EXL3)
+        exl3_drive.cur_layer = 0;
+#endif
         err.clear();
         if (o.no_capture) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
@@ -26164,7 +27159,7 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (thits.d_res == nullptr && !exl3_on) {   // (--exl3: the windows' experts come from the EXL3 stream, no table)
             std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
@@ -26179,6 +27174,21 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+#if defined(STRATA_EXL3)
+        if (exl3_on) {   // --exl3: no GGUF residency table - the windows' routed experts come from the EXL3 stream (the pool below)
+            vh = strata::core::VerifyHits{};
+            vh.external_experts = true;
+            // the stream's workspaces and both graph providers hold a window of at most kExl3WindowMaxT tokens (the fork's
+            // kVerifyMaxT; upstream's may be wider), so a wider window is refused here, never grown inside a callback
+            if (o.spec > kExl3WindowMaxT) {
+                std::fprintf(stderr, "strata generate: --exl3 runs decode windows of at most %d tokens (--spec %d after the drafters' "
+                                     "widening; lower --spec, --suffix-draft or the lookup chain)\n", kExl3WindowMaxT, o.spec);
+                return 2;
+            }
+            configure_exl3_verify_graph(vh, exl3_stream.get(), (int) ss.k);
+            configure_exl3_all_resident_graph(vh, exl3_stream.get(), exl3_drive, kExl3WindowMaxT, (int) ss.k);
+        }
+#endif
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
@@ -26417,6 +27427,7 @@ int main(int argc, char** argv) {
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
         // routed clearly more often.  Copies run between rounds, when the GPU is idle.
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+            if (exl3_on) return true;   // --exl3: the stream's per-layer LRU owns replacement; the GGUF tier has no tables here
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
             // STRATA_TRACE_ADAPT: why an adapt round did or did not swap.  Default off, one getenv, and it
@@ -26945,10 +27956,14 @@ int main(int argc, char** argv) {
             // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
-            const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            const bool run_ok = round_is_tree
-                ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
-                : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            strata::core::PoolMultiFn decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            void* decode_pool_user = (void*) &drive;
+#if defined(STRATA_EXL3)
+            if (exl3_on) { decode_pool_fn = &drive_exl3_pool_multi; decode_pool_user = (void*) &exl3_drive; }
+#endif
+            const bool run_ok = (round_is_tree
+                ? ver.run_tree(T, cur_tree, p, decode_pool_fn, decode_pool_user, outv.data(), err)
+                : ver.run(T, window.data(), p, decode_pool_fn, decode_pool_user, outv.data(), err)) && !(exl3_on && drive.d.failed);
             if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -27356,7 +28371,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) (srcp != nullptr ? srcp->reads() : 0));   // (null with --exl3)
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());

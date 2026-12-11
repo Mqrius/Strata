@@ -781,6 +781,9 @@ strata_gpu_engine()
 
 strata_cpu_kernels()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/exl3.cmake)   # -DSTRATA_ENABLE_EXL3=ON: EXL3 safetensors models (--exl3)
+strata_exl3()
+
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ

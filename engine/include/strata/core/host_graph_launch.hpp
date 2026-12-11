@@ -2,6 +2,9 @@
 
 #include <cuda_runtime.h>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 #include <utility>
@@ -21,7 +24,16 @@ public:
             pending_.store(true);
             worker_ = std::thread([this, graph, device] {
                 auto error = cudaSetDevice(device);
+                // STRATA_VERIFY_DEBUG: when the launch call came back (a call that stays in the runtime is the
+                // Windows HIP start hang: no other stream is served until it returns)
+                static const bool dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
+                const auto dbg_t0 = std::chrono::steady_clock::now();
                 if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                if (dbg) {
+                    std::fprintf(stderr, "verify dbg: launch call returned %d after %.2f ms\n", (int) error,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dbg_t0).count());
+                    std::fflush(stderr);
+                }
                 error_ = error;
                 pending_.store(false, std::memory_order_release);
             });

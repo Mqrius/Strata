@@ -30,6 +30,7 @@ namespace strata::kernels::cpu { class ExpertPool; }
 namespace strata::kernels { struct LoopVisit; }
 #endif
 
+namespace strata::kernels { class Exl3ExpertStream; }
 namespace strata::prefill {
 
 struct PrefillStats {
@@ -91,6 +92,10 @@ public:
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
+    /// EXL3: wait for every stream init made (compute, copies, KV), without re-carving, so a lender may reclaim the borrowed range.
+    bool sync_streams(std::string& err);
+    /// EXL3: the expert stream the prompt path asks for routed expert rows (null: the GGUF path).
+    void set_exl3_experts(kernels::Exl3ExpertStream* experts) { exl3_experts_ = experts; }
     int64_t chunk() const;
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
@@ -375,6 +380,7 @@ private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src, int64_t tail = -1);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
+    kernels::Exl3ExpertStream* exl3_experts_ = nullptr;   ///< set_exl3_experts
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.

@@ -70,6 +70,9 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
+#if defined(STRATA_EXL3)
+#include "strata/kernels/exl3.hpp"
+#endif
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/route_prior.hpp"
@@ -640,6 +643,10 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 
 }  // namespace
 
+// EXL3 port: the fork's dense multirow GEMV (STRATA_EXL3_DENSE_MV) is not carried over; the window serves every
+// dense projection from native_data, so the startup gates that ask keep demanding the native head / dense weights.
+bool dense_mv_enabled() { return false; }
+
 namespace {
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
 void diag_active_verifier(std::FILE* f) {
@@ -914,7 +921,7 @@ void Verifier::set_peer(PeerExperts* peer, int parity) {
     parity_ = parity;
     if (peer_ != nullptr && peer_->valid() && peer_->autonomous()) {
         peer_autonomous_ = true;
-        if (!all_resident_ && !always_publish_) {
+        if (!all_resident_ && !always_publish_ && !hits_.external_experts) {
             device_plan_ = true;
             if (skip_ == nullptr && device_ >= 0) {
                 const OnDevice on_dev(device_);
@@ -1087,7 +1094,31 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
         return false;
     }
-    if (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr)) {
+    // EXL3 (hits.external_experts): the routed experts come from the pool / an external provider, never from the
+    // GGUF expert cache, so there is no residency table, slot arena or blob layout in this mode.
+    if (hits.external_experts &&
+        (hits.d_res || hits.cache_base || hits.h_res || hits.slot_off || hits.n_slots != 0 || hits.blob != 0)) {
+        err = "verify: external experts cannot use a GGUF residency table";
+        return false;
+    }
+    if (const auto& eg = hits.external_graph; eg.user &&
+        (!hits.external_experts || !eg.refresh || !eg.hits || !eg.publish || !eg.skip ||
+         !eg.copy_misses || !eg.begin_host || !eg.end_host || remote_opt_ || always_publish_ ||
+         lb_ != 0 || (le_ >= 0 && le_ != g.n_layers))) {
+        err = "verify: external graph experts require a complete provider and one unpipelined stage";
+        return false;
+    }
+    if ((hits.exl3_ar.user || hits.exl3_ar.ready || hits.exl3_ar.launch) && !hits.external_experts) {
+        err = "verify: the EXL3 all-resident provider needs external experts";
+        return false;
+    }
+    // not carried over from the fork: the two-GPU P2P expert tier and the external graph's peer output transport
+    if (hits.peer_p2p.user || hits.external_graph.peer_user) {
+        err = "verify: the EXL3 peer (two-GPU) expert transport is not supported by this build";
+        return false;
+    }
+    if (!hits.external_experts &&
+        (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr))) {
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with "
               "--expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above "
               "says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, "
@@ -1525,7 +1556,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     all_resident_ = false;
     ar_off_ = false;
     h_res_ = hits.h_res;
-    if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
+    if (!hits.external_experts && (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr))
         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
@@ -1545,6 +1576,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
+    } else if (hits.external_experts && hits.exl3_ar.user && hits.exl3_ar.ready && hits.exl3_ar.launch) {
+        // EXL3: the provider says whether every expert of the stage is in VRAM (refresh_ar asks again per window)
+        const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
+        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
+            all_resident_ = true;
+            ar_off_ = !hits.exl3_ar.ready(hits.exl3_ar.user, nullptr);
+        }
     }
     if (g_side_mixer() > 0 &&
         ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
@@ -1563,7 +1601,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !all_resident_ && !always_publish_ && ((v != nullptr && std::atoi(v) != 0) || peer_autonomous_);
+        // (nor with external experts: the device plan reads the GGUF residency table, which that mode has not)
+        device_plan_ = !all_resident_ && !always_publish_ && !hits.external_experts &&
+                       ((v != nullptr && std::atoi(v) != 0) || peer_autonomous_);
 #if defined(STRATA_GPU_METAL)
         device_hits_ = false;
 #else
@@ -1717,7 +1757,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    // EXL3: an external graph provider serves one group per layer, and a stage whose provider can run all-resident
+    // is not split either (all_resident_, not ar_on(): both graph variants of a size share groups_[T], which the
+    // host's doorbell loop reads).  A window past kVerifyMaxT stays two groups: the per-group kernels' limit.
+    const bool ext_one_group = hits_.external_graph.user != nullptr || (all_resident_ && hits_.external_experts);
+    const int G = ((split_ && T >= 2 && !ext_one_group) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    if (hits_.external_graph.user != nullptr && (G != 1 || batch_rec_ || tree_rec_)) {
+        err = "verify: external graph experts support one group of at most " + std::to_string(kVerifyMaxT) +
+              " tokens, one window in flight (no batch or tree window)";
+        return false;
+    }
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -1944,6 +1993,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
+#if defined(STRATA_EXL3)
+        // EXL3: token_embd.weight is a plain 16-bit table (BF16 / F16), gathered row by row
+        if (w != nullptr && w->data != nullptr && !w->quantized() &&
+            (w->kind == WeightKind::Bf16InF32 || w->kind == WeightKind::F16InF32)) {
+            exl3_embed_gather_rows((const uint16_t*) w->data, w->ne0, w->ne1, w->kind == WeightKind::Bf16InF32, tok_, T,
+                                   emb_, cs);
+            broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+        } else
+#endif
+        {
         if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
             err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
             return false;
@@ -1956,6 +2015,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
                              row_codes, row_groups, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+        }
     }
 
 #ifdef STRATA_WITH_LOOP
@@ -2021,7 +2081,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                // (an external graph provider: PLE readiness is independent of expert residency - an all-hit layer 0
+                // bypasses its expert wait on this flag, so layer 1 waits for the host's PLE gather itself)
+                if (ar_on() || hits_.external_graph.user) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -3289,7 +3351,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
-            if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+            if (ar_on() && !hits_.external_experts && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
                 lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
                 !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
@@ -3446,13 +3508,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        // EXL3 external graph: this group's ring, as post() computes it
+#ifdef STRATA_WITH_LOOP
+        const uint32_t ext_ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
+#else
+        const uint32_t ext_ring = (uint32_t) ((l - lb_) * G + grp + 1);
+#endif
         if (ar_on()) {
+            if (!hits_.external_experts) {   // (EXL3: no GGUF plan - exl3_ar.launch in post() computes the routed rows)
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+            }
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -3467,6 +3537,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                               (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
 #endif
+            if (hits_.external_graph.user) {   // EXL3: the provider publishes (it snapshots the routes and the ring)
+                const auto& eg = hits_.external_graph;
+                eg.publish(eg.user, (int) l, xm, ids_ + tb * K, n, (int) K, m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
+                           ext_ring, cs);
+            } else
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
@@ -3492,7 +3567,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_fork_, cs);
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
             }
+            if (hits_.external_graph.user) {   // EXL3: the provider's device-resident hit rows, straight into the parts
+                const auto& eg = hits_.external_graph;
+                eg.hits(eg.user, (int) l, xm, ids_ + tb * K, n, (int) K, parts_ + (size_t) tb * K * N, ext_ring, cs);
+            }
         }
+        (void) ext_ring;
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
@@ -3561,7 +3641,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
         }
-        if (strata::kernels::cpu::expert_layout().native) {
+        // (EXL3 external experts: no GGUF hit kernel reads these images, and the GGUF expert layout may be empty)
+        if (hits_.external_experts) {
+        } else if (strata::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
@@ -3643,7 +3725,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
-        if (ar_on()) {
+        if (hits_.external_experts) {
+            // EXL3: every routed row comes from the provider or the host pool; no GGUF hit kernel runs
+            if (ar_on() && hits_.exl3_ar.user && hits_.exl3_ar.launch) {
+                stamp(l, 19, grp);
+                hits_.exl3_ar.launch(hits_.exl3_ar.user, (int) l, mixed_ + (size_t) tb * N, ids_ + tb * K, n, (int) K,
+                                     parts_out, cs);
+                stamp(l, 20, grp);
+            } else if (hits_.external_graph.user) {
+                const auto& eg = hits_.external_graph;
+                wait_flag_ge_or(m_flag_, ring, eg.skip(eg.user), cs);
+                eg.copy_misses(eg.user, m_ymiss_ + (size_t) tb * K * N, parts_out, n * (int) K, cs);
+            } else {
+                wait_flag_ge(m_flag_, ring, cs);
+                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+            }
+        } else if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -4194,7 +4291,19 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
-    if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
+    if (!all_resident_ || g_ == nullptr) return;
+    if (hits_.external_experts && hits_.exl3_ar.user && hits_.exl3_ar.ready) {   // EXL3: the provider's own residency
+        const bool off = !hits_.exl3_ar.ready(hits_.exl3_ar.user, cs_);
+        if (off != ar_off_) {
+            ar_off_ = off;
+            std::fprintf(stderr, "strata verify: EXL3 layers [%lld, %lld) %s\n", (long long) lb_,
+                         (long long) (le_ < 0 ? g_->n_layers : le_),
+                         off ? "have experts out of VRAM: the doorbell graph runs the windows"
+                             : "are 100% VRAM resident again: the zero-doorbell graph");
+        }
+        return;
+    }
+    if (h_res_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
     const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
@@ -4900,6 +5009,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     prelaunched_ = 0;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
+    if (hits_.external_graph.user) hits_.external_graph.refresh(hits_.external_graph.user, cs_);   // EXL3 (one stage: never pre)
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err)) return false;
@@ -5212,9 +5322,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
-        if (pool != nullptr)
+        // EXL3 external graph: begin_host false = every routed expert of the layer was a device hit, nothing to serve
+        const auto& eg = hits_.external_graph;
+        const bool serve_external = !eg.user || eg.begin_host(eg.user, (int) l);
+        if (pool != nullptr && serve_external)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (eg.user) eg.end_host(eg.user, (int) l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
@@ -5717,6 +5831,7 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
         err = "verify: run_tree requires a single-GPU verifier";
         return false;
     }
+    if (hits_.external_graph.user) { err = "verify: external graph experts do not serve tree windows"; return false; }
     if (ss_->ple.ready() &&
         ((ss_->ple.w.key_bf16 == nullptr && ss_->ple.w.key_native_data == nullptr) ||
          ss_->ple.w.value_bf16 == nullptr)) {
@@ -5986,6 +6101,7 @@ bool Verifier::wait_commit(std::string& err) {
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
+    if (hits_.external_graph.user) { err = "verify: external graph experts support one sequence"; return false; }
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
     if (slots.empty()) {
@@ -7447,6 +7563,7 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
 bool Verifier::capture_all(std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
+    if (hits_.external_graph.user) { err = "verify: external graph experts support one window in flight"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     struct NoEvict {   // every size is wanted at once here: a capture must not free another size's graph
@@ -7510,6 +7627,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (hits_.external_graph.user) { err = "verify: external graph experts support one window in flight"; return false; }
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }

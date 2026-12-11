@@ -46,8 +46,8 @@ inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+// The table: [160, 320001536] IQ4_NL (or [128, 160003584] on Qwen4-35B).  ne0 is the FAST axis, so one row is
+// contiguous elements.  The head-slowest flatten then makes 16 rows exactly n_embd.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
@@ -55,6 +55,7 @@ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: 
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
 inline constexpr int PLE_ROW_BYTES_NVFP4 = PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16;   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
+inline constexpr int PLE_ROW_BYTES_EXL3_MAX = 2 * (1 + PLE_HEAD_DIM * 8 / 16);   // 162: an ng8 EXL3 ring
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
@@ -193,6 +194,12 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
+    /// Open the EXL3 n-gram table (`ngram_embedding.safetensors`, the `exl3_ngram_trellis` rings) instead of
+    /// a GGUF's `per_layer_token_embd.weight`.  The ring shards are contiguous, so it is one flat table read
+    /// through the same PleReader (Direct SSD / Mmap); each row decodes as `mul1_codebook[state]*scale +
+    /// head_bias[head]` (docs/EXL3.md).  `PleIoOptions` applies as for the GGUF open.
+    bool open_exl3(const std::string& safetensors_path, std::string& err, const PleIoOptions& io);
+
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
     bool issue(const uint32_t* rows16);
@@ -247,6 +254,8 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// Hash constants read from the opened table (EXL3 safetensors metadata tensors) or `ple_artifact_consts()`.
+    const PleConsts& consts() const;
 
 private:
     struct Impl;

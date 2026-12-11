@@ -83,6 +83,11 @@
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
+#if defined(STRATA_EXL3)
+#include "strata/core/exl3_flags.hpp"
+#include "strata/kernels/exl3.hpp"
+#include "strata/kernels/exl3_experts.hpp"
+#endif
 #include "strata/prefill/moe_ws.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -1802,6 +1807,15 @@ struct Prefill::Impl {
     // (nullptr: identity signs or not folded), resolved once in init so a prompt chunk reads a pointer
     std::vector<const float*> had_sx, had_sh;
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+#if defined(STRATA_EXL3)
+    // --exl3 (set_exl3_experts): the routed ids come down on a side stream while the shared expert runs on the compute
+    // stream; the ids and the identity row map live in pinned buffers (made at the first EXL3 MoE layer, kept)
+    cudaStream_t exl3_d2h = nullptr;
+    cudaEvent_t exl3_route_ev = nullptr;
+    int32_t *exl3_ids_pinned = nullptr, *exl3_slot_pinned = nullptr;
+    size_t exl3_pinned_cap = 0, exl3_ident_filled = 0;
+    int64_t exl3_layer_chunks = 0, exl3_rows = 0;   // counters (release says them)
+#endif
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
@@ -1928,6 +1942,18 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
+#if defined(STRATA_EXL3)
+    if (impl_->exl3_layer_chunks > 0) {
+        std::fprintf(stderr, "strata prefill: EXL3 experts: %lld routed rows in %lld prompt layer passes went through the "
+                             "expert stream\n", (long long) impl_->exl3_rows, (long long) impl_->exl3_layer_chunks);
+        impl_->exl3_layer_chunks = impl_->exl3_rows = 0;
+    }
+    if (impl_->exl3_d2h) { cudaStreamSynchronize(impl_->exl3_d2h); cudaStreamDestroy(impl_->exl3_d2h); impl_->exl3_d2h = nullptr; }
+    if (impl_->exl3_route_ev) { cudaEventDestroy(impl_->exl3_route_ev); impl_->exl3_route_ev = nullptr; }
+    if (impl_->exl3_ids_pinned) { cudaFreeHost(impl_->exl3_ids_pinned); impl_->exl3_ids_pinned = nullptr; }
+    if (impl_->exl3_slot_pinned) { cudaFreeHost(impl_->exl3_slot_pinned); impl_->exl3_slot_pinned = nullptr; }
+    impl_->exl3_pinned_cap = impl_->exl3_ident_filled = 0;
+#endif
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
@@ -3193,6 +3219,22 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     return true;
 }
 
+// EXL3 (the arena loan's restore): every stream this prompt path made is waited for, without re-carving, so the lender
+// may take its ranks back - a cancelled read can leave copy / K/V work in flight that run()'s own end-of-call syncs
+// never reached.  `idle`'s streams plus the PLE upload stream and the EXL3 ids stream.
+bool Prefill::sync_streams(std::string& err) {
+    Impl& m = *impl_;
+    bool ok = idle(err);
+    if (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess) ok = false;
+#if defined(STRATA_EXL3)
+    if (m.exl3_d2h && cudaStreamSynchronize(m.exl3_d2h) != cudaSuccess) ok = false;
+#endif
+    if (!ok) {
+        (void) cudaGetLastError();
+        if (err.empty()) err = "prefill: the prompt path's streams failed to drain";
+    }
+    return ok;
+}
 int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
@@ -3263,7 +3305,14 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return decline("a drafter tensor is missing (Q8_0 projections / norms)");
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
-    if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
+#if defined(STRATA_EXL3)
+    // --exl3: the token embedding is a plain 16-bit table (BF16 / F16), gathered by exl3_embed_gather_rows
+    const bool raw_emb = exl3_experts_ != nullptr && wemb && wemb->data && !wemb->quantized() && wemb->ne0 == g.n_embd &&
+                         (wemb->kind == core::WeightKind::Bf16InF32 || wemb->kind == core::WeightKind::F16InF32);
+#else
+    constexpr bool raw_emb = false;
+#endif
+    if (!nemb && !raw_emb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
@@ -3349,6 +3398,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         // the input branches: the next token's embedding, and this cell's final residual rows
         if (nemb) {
             nemb->gather_dev(tok, nb, emb, m.cs);
+#if defined(STRATA_EXL3)
+        } else if (raw_emb) {
+            strata::kernels::exl3_embed_gather_rows((const uint16_t*) wemb->data, wemb->ne0, wemb->ne1,
+                                                    wemb->kind == core::WeightKind::Bf16InF32, tok, (int) nb, emb, m.cs);
+#endif
         } else {
             const auto* codes = (const uint8_t*) wemb->data;
             const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -4764,7 +4818,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool batched = hand_in_ == nullptr && m.tok_dev != nullptr;
         const core::NativeEmbed* nemb = core::native_embed();
         const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
-        if (batched && nemb == nullptr &&
+#if defined(STRATA_EXL3)
+        // --exl3: the token embedding is a plain 16-bit table (BF16 / F16), gathered by exl3_embed_gather_rows
+        const bool raw_emb = exl3_experts_ != nullptr && wemb && wemb->data && !wemb->quantized() && wemb->ne0 == g.n_embd &&
+                             (wemb->kind == core::WeightKind::Bf16InF32 || wemb->kind == core::WeightKind::F16InF32);
+#else
+        constexpr bool raw_emb = false;
+#endif
+        if (batched && nemb == nullptr && !raw_emb &&
             (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
              (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
             batched = false;
@@ -4780,6 +4841,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             if (nemb) {
                 nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+#if defined(STRATA_EXL3)
+            } else if (raw_emb) {
+                strata::kernels::exl3_embed_gather_rows((const uint16_t*) wemb->data, wemb->ne0, wemb->ne1,
+                                                        wemb->kind == core::WeightKind::Bf16InF32, m.tok_dev, (int) T, m.emb,
+                                                        m.cs);
+#endif
             } else {
                 const auto* codes = (const uint8_t*) wemb->data;
                 const auto* scales = (const float*) (codes + wemb->codes_bytes);
@@ -6199,8 +6266,115 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
-                    const bool defer_shared = !stream_all && stream_ahead_enabled();
+#if defined(STRATA_EXL3)
+                    const bool exl3_moe = exl3_experts_ != nullptr;   // --exl3: the routed experts are the EXL3 stream's
+#else
+                    constexpr bool exl3_moe = false;
+#endif
+                    const bool defer_shared = exl3_moe || (!stream_all && stream_ahead_enabled());
                     if (!defer_shared && !shared_expert()) return false;
+#if defined(STRATA_EXL3)
+                    if (exl3_moe) {
+                        // ---- the EXL3 expert step (ported from the EXL3 fork, one GPU: its peer share is not carried
+                        // over).  The routed ids come down - on a side stream, from pinned memory, while the shared
+                        // expert runs on the compute stream - and the stream groups, stages and computes the routed
+                        // rows on the device (Exl3ExpertStream::run_device: activations and rows are device buffers,
+                        // row i of Dm is route i's), so the combine reads them through the identity row map.
+                        pt.mark(kPfHostGroup, cs);
+                        const size_t tk = (size_t) T * K;
+                        if (m.exl3_pinned_cap < tk && !force_pageable()) {
+                            if (m.exl3_ids_pinned) { cudaFreeHost(m.exl3_ids_pinned); m.exl3_ids_pinned = nullptr; }
+                            if (m.exl3_slot_pinned) { cudaFreeHost(m.exl3_slot_pinned); m.exl3_slot_pinned = nullptr; }
+                            m.exl3_ident_filled = 0;
+                            const size_t cap = (size_t) std::max<int64_t>(T, m.T_max) * K;
+                            if (cudaHostAlloc((void**) &m.exl3_ids_pinned, cap * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+                                cudaHostAlloc((void**) &m.exl3_slot_pinned, cap * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+                                m.exl3_pinned_cap = cap;
+                            } else {
+                                cudaGetLastError();
+                                if (m.exl3_ids_pinned) { cudaFreeHost(m.exl3_ids_pinned); m.exl3_ids_pinned = nullptr; }
+                                if (m.exl3_slot_pinned) { cudaFreeHost(m.exl3_slot_pinned); m.exl3_slot_pinned = nullptr; }
+                                m.exl3_pinned_cap = 0;
+                            }
+                        }
+                        if (!m.exl3_d2h && cudaStreamCreateWithFlags(&m.exl3_d2h, cudaStreamNonBlocking) != cudaSuccess) {
+                            cudaGetLastError();
+                            m.exl3_d2h = nullptr;
+                        }
+                        if (m.exl3_d2h && !m.exl3_route_ev &&
+                            cudaEventCreateWithFlags(&m.exl3_route_ev, cudaEventDisableTiming) != cudaSuccess) {
+                            cudaGetLastError();
+                            m.exl3_route_ev = nullptr;
+                        }
+                        const bool pinned = m.exl3_ids_pinned != nullptr && m.exl3_pinned_cap >= tk;
+                        int32_t* ids_ptr = nullptr;
+                        if (pinned) {
+                            ids_ptr = m.exl3_ids_pinned;
+                        } else {
+                            m.ids_host.resize(tk);
+                            ids_ptr = m.ids_host.data();
+                        }
+                        if (pinned && m.exl3_d2h && m.exl3_route_ev) {
+                            if (cudaEventRecord(m.exl3_route_ev, m.cs) != cudaSuccess ||
+                                cudaStreamWaitEvent(m.exl3_d2h, m.exl3_route_ev, 0) != cudaSuccess ||
+                                cudaMemcpyAsync(ids_ptr, m.ids, tk * sizeof(int32_t), cudaMemcpyDeviceToHost, m.exl3_d2h) !=
+                                    cudaSuccess) {
+                                err = "prefill: EXL3 routing readback failed";
+                                return false;
+                            }
+                            // the shared expert on the compute stream, beside the ids' way down
+                            pt.mark(kPfRouter, cs);
+                            if (!shared_expert()) return false;
+                            pt.mark(kPfHostGroup, cs);
+                            if (const cudaError_t se = cudaStreamSynchronize(m.exl3_d2h); se != cudaSuccess) {
+                                err = std::string("prefill: EXL3 routing readback sync failed: ") + cudaGetErrorString(se);
+                                return false;
+                            }
+                        } else {
+                            pt.mark(kPfRouter, cs);
+                            if (!shared_expert()) return false;
+                            pt.mark(kPfHostGroup, cs);
+                            if (cudaMemcpyAsync(ids_ptr, m.ids, tk * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                err = "prefill: EXL3 routing readback failed";
+                                return false;
+                            }
+                        }
+                        for (size_t i = 0; i < tk; ++i)
+                            if (ids_ptr[i] < 0 || ids_ptr[i] >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                        int32_t* ident_src = nullptr;
+                        if (m.exl3_slot_pinned && m.exl3_pinned_cap >= tk) {
+                            ident_src = m.exl3_slot_pinned;
+                            for (size_t i = m.exl3_ident_filled; i < tk; ++i) ident_src[i] = (int32_t) i;
+                            if (tk > m.exl3_ident_filled) m.exl3_ident_filled = tk;
+                        } else {
+                            m.slot_host.resize(tk);
+                            for (size_t i = 0; i < tk; ++i) m.slot_host[i] = (int32_t) i;
+                            ident_src = m.slot_host.data();
+                        }
+                        // (pinned: the buffer is only ever the identity, so an upload in flight reads the same values;
+                        // pageable: the runtime stages the copy before it returns)
+                        if (cudaMemcpyAsync(m.slot_dev, ident_src, tk * sizeof(int32_t), cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                            err = "prefill: EXL3 row map upload failed";
+                            return false;
+                        }
+                        pt.mark(kPfGemmGU, cs);
+                        if (!exl3_experts_->run_device((int) l, m.mixed, ids_ptr, (int) T, (int) K, m.Dm, m.cs)) {
+                            err = "prefill: EXL3 grouped FFN failed at layer " + std::to_string(l);
+                            return false;
+                        }
+                        pt.mark(kPfCombine, cs);
+                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                        ++m.exl3_layer_chunks;
+                        m.exl3_rows += (int64_t) tk;
+                        if (static bool said = false; !said) {
+                            said = true;
+                            std::fprintf(stderr, "strata prefill: EXL3 experts: the batched prompt reader computes each chunk's routed rows "
+                                                 "through the expert stream (ids read back %s)\n",
+                                         pinned && m.exl3_d2h && m.exl3_route_ev ? "on a side stream, beside the shared expert" : "on the compute stream");
+                        }
+                    } else {
+#endif
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
                     // the streamed walk, in which every non-resident expert of the layer comes through the ring in id
@@ -8377,6 +8551,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     moe_combine_deferred = combine_deferred;
 #endif
+#if defined(STRATA_EXL3)
+                    }   // (the GGUF expert step: everything from the EXL3 branch's `else` above)
+#endif
                 }
 #ifdef STRATA_WITH_LOOP
                 if (loop_on && strata::kernels::loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: the block's LoRA on its HC-mixed input, added to its output
@@ -9275,6 +9452,9 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (cyc_ != nullptr) { err = "prefill: multi-prompt read declined (a cyclic layer split)"; return false; }
 #endif
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+#if defined(STRATA_EXL3)
+    if (exl3_experts_ != nullptr) { err = "prefill: multi-prompt read declined (--exl3: the layer-major walk has no EXL3 expert step)"; return false; }
+#endif
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
@@ -10698,6 +10878,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
     if (hand_in_ == nullptr && impl_ &&
+#endif
+#if defined(STRATA_EXL3)
+        exl3_experts_ == nullptr &&   // --exl3: chunk-major only (the layer-major walk has no EXL3 expert step)
 #endif
         strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();

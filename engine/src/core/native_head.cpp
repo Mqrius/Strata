@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/weights.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -44,6 +45,7 @@ NativeHead::~NativeHead() {
 
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    if (!owns_weights_) { weights_ = nullptr; host_ = nullptr; }   // bind(): the projection is the weight table's; only the scratch below is this head's
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
         if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
@@ -93,6 +95,28 @@ void NativeHead::unload() {
     n_in_ = n_out_ = 0;
     type_ = -1;
     device_ = -1;
+    owns_weights_ = true;
+}
+
+// EXL3: the loader has already reconstructed the output projection as a native (Q8_0) matrix in the weight table;
+// borrow it instead of reading a GGUF.  The table must outlive this head.
+bool NativeHead::bind(const WeightRef& w, std::string& err) {
+    if (loaded() || !w.native_data || !strata::kernels::native_mmvq_supported(w.native_type) ||
+        w.ne0 <= 0 || w.ne0 > INT_MAX || w.ne0 % 256 || w.ne1 <= 0 || w.ne1 > INT_MAX) {
+        err = "native head: cannot bind the loaded output projection";
+        return false;
+    }
+    if (cudaGetDevice(&device_) != cudaSuccess ||
+        cudaMalloc(&scratch_, strata::kernels::native_q8_1_bytes((int) w.ne0, 1)) != cudaSuccess) {
+        err = "native head: activation scratch allocation failed";
+        device_ = -1;
+        return false;
+    }
+    weights_ = const_cast<void*>(w.native_data);
+    type_ = w.native_type; n_in_ = (int) w.ne0; n_out_ = (int) w.ne1;
+    bytes_ = strata::kernels::native_mmvq_weight_bytes(type_, n_in_, n_out_);
+    owns_weights_ = false;
+    return true;
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,

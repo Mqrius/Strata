@@ -122,9 +122,20 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #endif
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamCaptureStatusActive hipStreamCaptureStatusActive
+#if defined(_WIN32)   // Windows: which hardware queue a stream lands on is chosen (STRATA_STREAM_MAP), see win_stream_place.hpp
+#include "strata/platform/win_stream_place.hpp"
+#define cudaStreamCreate(s) strata_stream_place::create((s), 0, false, __FILE__, __LINE__)
+#define cudaStreamCreateWithFlags(s, f) strata_stream_place::create((s), (f), true, __FILE__, __LINE__)
+#else
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#endif
+#if defined(_WIN32)
+#define cudaStreamDestroy(s) strata_stream_place::destroy((s))
+#else
 #define cudaStreamDestroy hipStreamDestroy
+#endif
 #define cudaStreamEndCapture hipStreamEndCapture
 #define cudaStreamIsCapturing hipStreamIsCapturing
 #define cudaStreamNonBlocking hipStreamNonBlocking

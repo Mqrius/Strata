@@ -7,6 +7,9 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#if defined(STRATA_EXL3)
+#include "strata/kernels/exl3.hpp"   // an EXL3 target's 16-bit embedding rows
+#endif
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -469,6 +472,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     EmbedFn embed = [we](const int32_t* tok, int n, float* out, cudaStream_t cs) {
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok, n, out, cs);
+#if defined(STRATA_EXL3)
+        } else if (we != nullptr && we->data != nullptr && !we->quantized() &&
+                   (we->kind == WeightKind::Bf16InF32 || we->kind == WeightKind::F16InF32)) {   // an EXL3 target: its embedding is a plain 16-bit table
+            kernels::exl3_embed_gather_rows((const uint16_t*) we->data, we->ne0, we->ne1, we->kind == WeightKind::Bf16InF32, tok, n, out, cs);
+#endif
         } else if (we != nullptr) {
             const auto* codes = (const uint8_t*) we->data;
             const auto* scales = (const float*) (codes + we->codes_bytes);
